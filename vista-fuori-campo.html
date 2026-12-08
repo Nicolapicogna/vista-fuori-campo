@@ -405,7 +405,7 @@ textarea.input{resize:none;line-height:1.65;padding-top:10px}
     <div class="page-head-row">
       <div>
         <div class="page-title">Rilievo <em id="nextNumTitle">01</em></div>
-        <div class="page-app">Vista fuori campo · v18.2</div>
+        <div class="page-app">Vista fuori campo · v18.3</div>
       </div>
       <button class="pill-btn" onclick="overrideNum()">modifica</button>
     </div>
@@ -736,6 +736,7 @@ async function doLogin(){
     try{const h=localStorage.getItem('vfc_h');if(h)S.history=JSON.parse(h);}catch(e){}
     try{const a=localStorage.getItem('vfc_artisti');if(a){const parsed=JSON.parse(a);if(parsed&&parsed.length>=3)S.artisti=parsed;}}catch(e){}
 
+    document.getElementById('s-login').style.display='none';
     document.getElementById('bottomNav').style.display='flex';
     navTo('s-main','nav-g');
     initCtx();loadBlacklist();renderArtisti();renderTracce();renderBlacklist();renderPaes();renderUsoMain();
@@ -1022,7 +1023,7 @@ async function getArtistContext(artistName){
       const cls=items.map(x=>({x,k:classificaTraccia(x,artist.name)}));
       let sc=cls.filter(o=>o.k==='album');
       if(sc.length<12)sc=sc.concat(cls.filter(o=>o.k==='ost'));          // colonne sonore dell'artista solo se servono
-      if(sc.length<5)sc=sc.concat(cls.filter(o=>o.k==='compilation'));   // compilation/playlist solo come ultima risorsa
+      // compilation e playlist: mai, anche se i brani sono pochi
       console.log('TRACCE',artist.name,'| album:',cls.filter(o=>o.k==='album').length,'| ost:',cls.filter(o=>o.k==='ost').length,'| compilation scartate:',cls.filter(o=>o.k==='compilation').length);
       topBrani=sc.slice(0,60).map(o=>{const t=o.x;return {id:t.id,titolo:t.title,album:t.album?t.album.title:'',durata:Math.floor(t.duration/60)+':'+(t.duration%60).toString().padStart(2,'0')};});}
     if(similarRes.status==='fulfilled'){const d=await similarRes.value.json();if(d.code===401){tokenScaduto();return null;}simili=(d.artists&&d.artists.items||[]).slice(0,5).map(a=>a.name);}
@@ -1049,7 +1050,7 @@ function normalize2(s){return s.toLowerCase().replace(/[^a-z0-9]/g,'');}
 
 async function cercaSuQobuz(artista,titolo){
   const q=encodeURIComponent(artista+' '+titolo);
-  const res=await fetchWithTimeout(`https://vfc-proxy.nicola-picogna.workers.dev/?url=https://www.qobuz.com/api.json/0.2/catalog/search?query=${q}&limit=8&app_id=${S.appId}`,{headers:{'X-User-Auth-Token':S.token}},20000);
+  const res=await fetchWithTimeout(`https://vfc-proxy.nicola-picogna.workers.dev/?url=https://www.qobuz.com/api.json/0.2/catalog/search?query=${q}&limit=20&app_id=${S.appId}`,{headers:{'X-User-Auth-Token':S.token}},20000);
   const data=await res.json();
   if(data.code===401){tokenScaduto();return null;}
   const items=data.tracks&&data.tracks.items||[];
@@ -1057,6 +1058,7 @@ async function cercaSuQobuz(artista,titolo){
   const minA=Math.max(2,Math.min(4,aN.length));
   const minT=Math.max(3,Math.min(5,tN.length));
   return items.find(t=>{
+    if(classificaTraccia(t,artista)==='compilation')return false; // solo discografia dell'artista
     const tA=normalize2(t.performer?t.performer.name:(t.album&&t.album.artist?t.album.artist.name:''));
     const tT=normalize2(t.title||'');
     const artistaMatch=tA===aN||tA.includes(aN.slice(0,minA))||aN.includes(tA.slice(0,minA));
@@ -1142,14 +1144,14 @@ async function rigenera(pos){
   const artistiPlaylist=S.currentPl.brani.filter(x=>x.pos!==pos).map(x=>normalizeArtistName(x.artista)).filter(Boolean);
   const recentArtisti=getRecentArtistNames();
   const escludi=[b.titolo,...braniGiaUsati.map(x=>x.titolo)].map(t=>'"'+t+'"').join(', ');
-  const esclusiArtisti=[normalizeArtistName(b.artista),...artistiPlaylist,...recentArtisti,...S.blacklist.map(normalizeArtistName)];
+  const esclusiArtisti=[normalizeArtistName(b.artista),...artistiPlaylist,...recentArtisti,...S.blacklist.map(normalizeArtistName),...S.artisti.map(normalizeArtistName).filter(Boolean)];
 
   try{
     let suggestion=null;
     for(let tentativo=1;tentativo<=3;tentativo++){
       el.innerHTML='<div class="sdot s-wait"></div>Nuovo suggerimento'+(tentativo>1?' — correzione…':'…');
       const esclusiArtistiTesto=[...new Set(esclusiArtisti)].join(', ');
-      const _p1='Sei un curatore musicale. Per il paesaggio "'+b.paesaggio+'" e il campo sonoro degli intorni ['+S.artisti.join(', ')+'], suggerisci UN brano di un artista DIVERSO da quelli gia usati. NON usare nessuno di: '+esclusiArtistiTesto+'. Escludi questi brani: '+escludi+'. Rispondi SOLO con JSON: {"artista":"X","titolo":"Y"}';
+      const _p1='Sei un curatore musicale. Per il paesaggio "'+b.paesaggio+'" partendo dai legami (collaboratori, side project) degli intorni ['+S.artisti.join(', ')+'], suggerisci UN brano di un artista DIVERSO da quelli gia usati. NON usare nessuno di: '+esclusiArtistiTesto+'. Escludi questi brani: '+escludi+'. Rispondi SOLO con JSON: {"artista":"X","titolo":"Y"}';
       const res=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'Content-Type':'application/json','x-api-key':S.anthropicKey,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},body:JSON.stringify({model:'claude-haiku-4-5-20251001',max_tokens:100,messages:[{role:'user',content:_p1}]})});
       const data=await res.json();registraUso('rigenera','claude-haiku-4-5-20251001',data);
       const text=data.content&&data.content.map(x=>x.text||'').join('').trim().replace(/```json|```/g,'');
@@ -1232,7 +1234,7 @@ async function verificaIntorni(artisti){
       const input=document.createElement('input');
       input.id='vi-input';
       input.className='art-input';
-      input.style.cssText='width:100%;margin-bottom:16px;background:var(--bg2);border:1px solid var(--border);border-radius:6px;padding:10px 12px;font-size:14px;color:var(--text)';
+      input.style.cssText='width:100%;margin-bottom:16px;background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:10px 12px;font-size:14px;color:var(--text)';
       input.placeholder='Sostituisci con...';
       input.value=nome;
       const row=document.createElement('div');
@@ -1298,11 +1300,16 @@ async function buildArtistPool(artVerificati, statusEl){
   const nBio=Object.keys(artistiEspansiMap).length;
   const tettoSimili=Math.max(4,10-nBio); // poche bio → i simili riempiono; tante bio → solo 4 simili
   let nSimili=0;
-  artistiConCtx.forEach(({nome,ctx})=>{
-    if(nSimili>=tettoSimili)return;
-    const s=[...ctx.simili].sort(()=>Math.random()-0.5).find(x=>!isBlacklisted(x)&&!artistiEspansiMap[x]);
-    if(s){artistiEspansiMap[s]=nome;nSimili++;}
-  });
+  const intorniNorm=new Set(artVerificati.map(normalizeArtistName));
+  Object.keys(artistiEspansiMap).forEach(x=>{if(intorniNorm.has(normalizeArtistName(x)))delete artistiEspansiMap[x];});
+  const similiMischiati=artistiConCtx.map(({nome,ctx})=>({nome,lista:[...ctx.simili].sort(()=>Math.random()-0.5)}));
+  for(let giro=0;giro<2;giro++){ // max 2 simili per intorno
+    similiMischiati.forEach(({nome,lista})=>{
+      if(nSimili>=tettoSimili)return;
+      const s=lista.find(x=>!isBlacklisted(x)&&!artistiEspansiMap[x]&&!intorniNorm.has(normalizeArtistName(x)));
+      if(s){artistiEspansiMap[s]=nome;nSimili++;}
+    });
+  }
   console.log('Artisti da bio:',nBio,'| simili:',nSimili);
   if(statusEl)statusEl.textContent='Recupero brani affini…';
   const artistiEspansi=Object.keys(artistiEspansiMap);
@@ -1321,7 +1328,7 @@ async function buildArtistPool(artVerificati, statusEl){
     }
   });
   artistiConCtx.forEach(({nome,ctx})=>{
-    const shuffled=[...ctx.topBrani.slice(3,20)].sort(()=>Math.random()-0.5).slice(0,3);
+    const shuffled=[...ctx.topBrani.slice(3,20)].sort(()=>Math.random()-0.5).slice(0,2);
     shuffled.forEach(b=>poolCompleto.push({...b,artista:ctx.nome||nome,_fonte:'intorno',_via:nome}));
   });
   console.log('POOL:',poolCompleto.length,'brani | angolo:',angolo);
@@ -1461,7 +1468,7 @@ function addBan(){
 function delBan(i){S.blacklist.splice(i,1);saveBlacklist();renderBlacklist();}
 
 /* ---------- Pool ---------- */
-function capFonte(b){return b._fonte==='simile'?4:b._fonte==='intorno'?3:8;}
+function capFonte(b){return b._fonte==='simile'?4:b._fonte==='intorno'?2:8;}
 function diversificaPool(pool){
   const visti=new Set(),g={};
   pool.forEach(b=>{
@@ -1572,14 +1579,14 @@ REGOLE DI SELEZIONE:
 3. Cerca candidati con funzioni diverse: ingresso, continuità, deviazione, tensione, apertura, centro, uscita${S.bonusOn?', e un candidato con funzione "bonus" adatto a: '+BONUS_CTX[S.dir]:''}.
 4. Almeno 2 candidati adatti a ciascun paesaggio della sequenza (${c.prog}).
 5. Ogni artista compare al massimo una volta.
-6. Provenienza dei candidati: almeno 5 devono essere [via bio X] (collaboratori e side project dalle biografie), se il pool ne offre abbastanza; al massimo 3 [simile a X]; al massimo 2 [intorno: X]. Le biografie sono la fonte principale: i brani [simile a X] sono solo un complemento.
+6. Provenienza dei candidati: almeno 5 devono essere [via bio X] (collaboratori e side project dalle biografie), se il pool ne offre abbastanza; al massimo 3 [simile a X]; al massimo 1 [intorno: X]. Le biografie sono la fonte principale: i brani [simile a X] sono solo un complemento.
 7. Non scegliere solo brani che assomigliano agli intorni: cerca anche collegamenti indiretti (collaborazioni, side project, affinità documentate).
 8. Privilegia brani meno ovvi, evita i singoli più famosi.
 9. Evita brani puramente ambient/drone senza elementi ritmici o tensione: il rilievo deve avere corpo e direzione, non solo atmosfera. Cerca un elemento che muova, che graffi, che pesi.
 10. Evita brani oltre i 7 minuti salvo eccezioni fortemente motivate.
 11. Preferisci brani da album, EP, b-side o best of dell'artista stesso, in versione studio originale o remastered: evita compilation di vari artisti, playlist, colonne sonore, live, demo, bootleg, acustiche.
 12. Evita artisti con posizioni ideologiche estreme.
-13. Il tono deve emergere da meteo, stagione ed energia indicati, non da etichette come "cupo" o "malinconico". Resta nell'orbita stilistica degli intorni e nell'angolo implicito nel pool.
+13. Il tono deve emergere da meteo, stagione ed energia indicati, non da etichette come "cupo" o "malinconico". Gli intorni sono un punto di partenza, non il modello da imitare: scegli i brani per la loro funzione nell'arco narrativo, seguendo i legami emersi da biografie e artisti simili.
 14. Evita che tutti i candidati abbiano lo stesso tono emotivo.
 15. Includi alcuni candidati con funzione di sorpresa. La sorpresa deve essere proporzionale alla solidità della connessione musicale ed essere spiegabile musicalmente:
    sorpresa 0-3 = continuità evidente; 4-6 = deviazione leggibile; 7-8 = salto significativo ma motivato; 9-10 = solo se il brano crea una nuova direzione necessaria alla sequenza.
@@ -1609,7 +1616,7 @@ Rispondi SOLO con JSON valido:
     const na=normalizeArtistName(pb.artista);
     if(artisti.has(na))return;
     if(pb._fonte==='simile'){if(nSim>=3)return;nSim++;}
-    if(pb._fonte==='intorno'){if(nInt>=2)return;nInt++;}
+    if(pb._fonte==='intorno'){if(nInt>=1)return;nInt++;}
     visti.add(i);artisti.add(na);
     cand.push({pool_idx:i,titolo:pb.titolo,artista:pb.artista,album:pb.album,durata:pb.durata,qobuzId:pb.id,_fonte:pb._fonte,_via:pb._via,funzione:k.funzione||'',paesaggio:k.paesaggio||'',energia:k.energia,tensione:k.tensione,densita:k.densita,spazio:k.spazio,sorpresa:k.sorpresa,motivo:k.motivo||''});
   });
@@ -1618,7 +1625,7 @@ Rispondi SOLO con JSON valido:
   const minCand=Math.max(9,c.arco.length+3);
   let integrati=0;
   if(cand.length<minCand){
-    const ord={espanso:0,intorno:1,simile:2};
+    const ord={espanso:0,simile:1,intorno:2};
     const extra=c.poolList.map((b,i)=>({b,i:i+1})).filter(o=>!visti.has(o.i)).sort((x,y)=>((ord[x.b._fonte]??3)-(ord[y.b._fonte]??3))||(Math.random()-0.5));
     for(const o of extra){
       if(cand.length>=minCand)break;
@@ -1666,7 +1673,7 @@ REGOLE DI MONTAGGIO:
 7. Il brano più intenso NON è automaticamente l'ultimo; il più bello NON è automaticamente il centro.
 8. Inserisci almeno una deviazione significativa se i candidati lo consentono, e dai-le una conseguenza: il brano successivo deve far capire perché era necessaria.
 9. L'ultimo brano deve lasciare una trasformazione, non solo "chiudere bene".
-10. Considera energia, densità, spazio, tensione, timbro implicito e funzione. A parità di efficacia, preferisci i brani con origine "via bio" a quelli "simile a": nella sequenza finale al massimo 2 brani "simile a".
+10. Considera energia, densità, spazio, tensione, timbro implicito e funzione. A parità di efficacia, preferisci i brani con origine "via bio" a quelli "simile a": nella sequenza finale al massimo 2 brani "simile a" e al massimo 1 brano "intorno".
 11. Test della transizione, per ogni coppia: "se tolgo il primo brano, il secondo perde parte del suo significato?" Se no, cerca una sequenza migliore.${S.bonusOn?`\n12. BONUS TRACK: aggiungi in fondo UN brano dei candidati non usati, adatto a "${BONUS_CTX[S.dir]}", con "bonus":true e paesaggio "Bonus". Non conta nella durata.`:''}
 
 SOTTOTITOLO: una frase breve in stile "found narrative", come un graffito, un cartello o una scritta trovata lungo il tragitto. Specifico, non generico.
@@ -1680,13 +1687,14 @@ Rispondi SOLO con JSON valido:
 function assemblaMontaggioVFC(r,c,cand){
   const byId=new Map(cand.map(x=>[x.pool_idx,x]));
   const lista=PAES[S.dir];
-  let prev=0,haBonus=false;
+  let prev=0,haBonus=false,nInt=0;
   const usati=new Set(),artisti=new Set(),brani=[];
   (r.brani||[]).forEach(b=>{
     const k=byId.get(Number(b.pool_idx));
     if(!k||usati.has(k.pool_idx))return;
     const na=normalizeArtistName(k.artista);
     if(artisti.has(na))return;
+    if(k._fonte==='intorno'&&!k.obbligatorio){if(nInt>=1)return;nInt++;} // max 1 brano degli intorni
     usati.add(k.pool_idx);artisti.add(na);
     const bonus=S.bonusOn&&!!b.bonus&&!haBonus;
     if(bonus)haBonus=true;
@@ -1721,13 +1729,14 @@ function completaDurataVFC(pl,c,cand){
   const usati=new Set(pl.brani.map(b=>b.pool_idx));
   const artisti=new Set(pl.brani.map(b=>normalizeArtistName(b.artista)));
   const liberi=cand.filter(x=>!usati.has(x.pool_idx)&&!artisti.has(normalizeArtistName(x.artista)))
-    .sort((a,b)=>((b.obbligatorio?1:0)-(a.obbligatorio?1:0))||((a._fonte==='simile'?1:0)-(b._fonte==='simile'?1:0)));
+    .sort((a,b)=>((b.obbligatorio?1:0)-(a.obbligatorio?1:0))||((a._fonte==='intorno'?2:a._fonte==='simile'?1:0)-(b._fonte==='intorno'?2:b._fonte==='simile'?1:0)));
   const nNonBonus=()=>pl.brani.filter(b=>!b.bonus).length;
   const prima=minTotali(pl.brani),nPrima=nNonBonus();
   while(liberi.length&&(minTotali(pl.brani)<c.dur.min||nNonBonus()<nMin)&&minTotali(pl.brani)<c.dur.max){
     const k=liberi.shift();
     const na=normalizeArtistName(k.artista);
     if(artisti.has(na))continue;
+    if(k._fonte==='intorno'&&!k.obbligatorio&&pl.brani.some(b=>b._fonte==='intorno'&&!b.pinned))continue;
     artisti.add(na);
     let pi=lista.indexOf(k.paesaggio);if(pi<0)pi=lista.length-1;
     let ins=0;
@@ -1743,7 +1752,7 @@ function completaDaPoolVFC(pl,c){
   const lista=PAES[S.dir],na=normalizeArtistName;
   const usati=new Set(pl.brani.map(b=>b.pool_idx));
   const artisti=new Set(pl.brani.map(b=>na(b.artista)));
-  const prio={espanso:0,intorno:1,simile:2};
+  const prio={espanso:0,simile:1,intorno:2};
   const prima=minTotali(pl.brani),nPrima=pl.brani.filter(b=>!b.bonus).length;
   for(let g=0;g<6;g++){
     const tot=minTotali(pl.brani);
@@ -1839,7 +1848,7 @@ REGOLE DI SELEZIONE:
 Evita brani puramente ambient/drone senza elementi ritmici o tensione — il rilievo deve avere corpo e direzione, non solo atmosfera. Cerca sempre un elemento che muova, che graffi, che pesi.
 Evita brani oltre i 7 minuti salvo eccezioni fortemente motivate dal paesaggio.
 Preferisci sempre la versione studio originale o remastered — evita versioni live, demo, bootleg, acustiche o registrazioni di qualità inferiore. Se un brano esiste in più versioni, scegli quella di studio o remastered.
-Il tono del rilievo deve emergere da meteo, stagione ed energia indicati — non da default "cupi" o "malinconici". Rimani sempre nell'orbita stilistica degli intorni indicati.${pinned.length?'\n\nBRANI VINCOLATI (devono essere inclusi):\n'+pinned.map(t=>`"${t.titolo}" di ${t.artista}`).join('\n'):''}
+Il tono del rilievo deve emergere da meteo, stagione ed energia indicati — non da default "cupi" o "malinconici". Gli intorni sono un punto di partenza: scegli per l'arco narrativo, non per somiglianza.${pinned.length?'\n\nBRANI VINCOLATI (devono essere inclusi):\n'+pinned.map(t=>`"${t.titolo}" di ${t.artista}`).join('\n'):''}
 ${recentBrani.length?'\nBRANI GIÀ USATI DI RECENTE (NON ripetere questi brani — né titolo né artista):\n'+recentBrani.slice(0,15).join('\n'):''}${recentArtisti.length?'\nARTISTI GIÀ USATI NEGLI ULTIMI 8 RILIEVI (REGOLA OBBLIGATORIA: NON usare questi artisti; cerca alternative nel loro campo sonoro):\n'+recentArtisti.join(', '):''}
 ${fb?'\nFEEDBACK SUI RILIEVI PRECEDENTI:\n'+fb:''}
 
