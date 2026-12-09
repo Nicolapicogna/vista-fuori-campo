@@ -405,7 +405,7 @@ textarea.input{resize:none;line-height:1.65;padding-top:10px}
     <div class="page-head-row">
       <div>
         <div class="page-title">Rilievo <em id="nextNumTitle">01</em></div>
-        <div class="page-app">Vista fuori campo · v18.3</div>
+        <div class="page-app">Vista fuori campo · v18.4</div>
       </div>
       <button class="pill-btn" onclick="overrideNum()">modifica</button>
     </div>
@@ -986,29 +986,38 @@ function saveState(){try{localStorage.setItem('vfc_h',JSON.stringify(S.history))
 
 
 // album = album/EP/singolo/best of DELL'artista; ost = colonna sonora dell'artista; compilation = album di altri artisti, Various Artists, playlist
-function classificaTraccia(t,nomeArtista){
+function classificaTraccia(t,nomeArtista,aid){
   const alb=t.album||{};
   const titolo=(alb.title||'').toLowerCase();
   const aaNome=alb.artist&&alb.artist.name?alb.artist.name:'';
+  const aaId=alb.artist&&alb.artist.id;
   const aa=normalizeArtistName(aaNome),me=normalizeArtistName(nomeArtista);
+  const vicini=(x,y)=>!!x&&!!y&&(x===y||(x.length>=4&&y.length>=4&&(x.includes(y)||y.includes(x))));
   if(aa){
-    const stesso=aa===me||(me.length>=4&&aa.length>=4&&(aa.includes(me)||me.includes(aa)));
-    if(!stesso)return 'compilation';
+    const stessoId=aid&&aaId&&String(aaId)===String(aid);
+    if(!stessoId&&!vicini(aa,me))return 'compilation';
+  }else{
+    // album senza artista indicato: lo tengo solo se l'interprete del brano è lui
+    const pf=normalizeArtistName(t.performer&&t.performer.name);
+    if(!vicini(pf,me))return 'compilation';
   }
-  if(/various|artisti vari/i.test(aaNome)||/\b(various artists|artisti vari|playlist|dj mix|mixed by)\b/.test(titolo))return 'compilation';
+  if(/various|artisti vari/i.test(aaNome)||/\b(various artists|artisti vari|playlist|dj mix|mixed by|tribute|karaoke|made famous|originally performed|sampler|compilation|cover version)\b/.test(titolo))return 'compilation';
   if(/soundtrack|\bost\b|original (motion picture|score|series|television|film)|music from|colonna sonora|bande originale|\bscore\b/.test(titolo))return 'ost';
   return 'album';
 }
 
-async function getArtistContext(artistName){
+async function getArtistContext(artistName,strict){
   try{
     const searchRes=await fetchWithTimeout(
-      `https://vfc-proxy.nicola-picogna.workers.dev/?url=https://www.qobuz.com/api.json/0.2/catalog/search?query=${encodeURIComponent(artistName)}&limit=3&type=artists&app_id=${S.appId}`,
+      `https://vfc-proxy.nicola-picogna.workers.dev/?url=https://www.qobuz.com/api.json/0.2/catalog/search?query=${encodeURIComponent(artistName)}&limit=5&type=artists&app_id=${S.appId}`,
       {headers:{'X-User-Auth-Token':S.token}},15000
     );
     const searchData=await searchRes.json();
     if(searchData.code===401){tokenScaduto();return null;}
-    const artist=searchData.artists&&searchData.artists.items&&searchData.artists.items[0];
+    const arts=searchData.artists&&searchData.artists.items||[];
+    const nn=normalizeArtistName(artistName);
+    // preferisco il nome identico; per gli artisti presi dalle biografie niente omonimi approssimativi
+    const artist=arts.find(a=>normalizeArtistName(a.name)===nn)||(strict?null:arts[0]);
     if(!artist)return null;
     const aid=artist.id;
     const [detailRes,tracksRes,similarRes,playlistRes]=await Promise.allSettled([
@@ -1017,10 +1026,10 @@ async function getArtistContext(artistName){
       fetchWithTimeout(`https://vfc-proxy.nicola-picogna.workers.dev/?url=https://www.qobuz.com/api.json/0.2/artist/getSimilarArtists?artist_id=${aid}&limit=8&app_id=${S.appId}`,{headers:{'X-User-Auth-Token':S.token}},15000),
       fetchWithTimeout(`https://vfc-proxy.nicola-picogna.workers.dev/?url=https://www.qobuz.com/api.json/0.2/artist/get?artist_id=${aid}&extra=playlists&limit=5&app_id=${S.appId}`,{headers:{'X-User-Auth-Token':S.token}},15000),
     ]);
-    let bio='',topBrani=[],simili=[],playlistInfo='';
-    if(detailRes.status==='fulfilled'){const d=await detailRes.value.json();if(d.code===401){tokenScaduto();return null;}bio=d.biography&&d.biography.content?d.biography.content.replace(/<[^>]+>/g,'').slice(0,1600):'';}
+    let bio='',topBrani=[],simili=[],playlistInfo='',nAlbumTot=0,nScartati=0;
+    if(detailRes.status==='fulfilled'){const d=await detailRes.value.json();if(d.code===401){tokenScaduto();return null;}bio=d.biography&&(d.biography.content||d.biography.summary)?(d.biography.content||d.biography.summary).replace(/<[^>]+>/g,'').slice(0,3500):'';}
     if(tracksRes.status==='fulfilled'){const d=await tracksRes.value.json();if(d.code===401){tokenScaduto();return null;}const items=d.tracks&&d.tracks.items||[];
-      const cls=items.map(x=>({x,k:classificaTraccia(x,artist.name)}));
+      const cls=items.map(x=>({x,k:classificaTraccia(x,artist.name,aid)}));nAlbumTot=cls.filter(o=>o.k==='album').length;nScartati=cls.filter(o=>o.k==='compilation').length;
       let sc=cls.filter(o=>o.k==='album');
       if(sc.length<12)sc=sc.concat(cls.filter(o=>o.k==='ost'));          // colonne sonore dell'artista solo se servono
       // compilation e playlist: mai, anche se i brani sono pochi
@@ -1028,7 +1037,7 @@ async function getArtistContext(artistName){
       topBrani=sc.slice(0,60).map(o=>{const t=o.x;return {id:t.id,titolo:t.title,album:t.album?t.album.title:'',durata:Math.floor(t.duration/60)+':'+(t.duration%60).toString().padStart(2,'0')};});}
     if(similarRes.status==='fulfilled'){const d=await similarRes.value.json();if(d.code===401){tokenScaduto();return null;}simili=(d.artists&&d.artists.items||[]).slice(0,5).map(a=>a.name);}
     if(playlistRes.status==='fulfilled'){const d=await playlistRes.value.json();if(d.code===401){tokenScaduto();return null;}const pls=d.playlists&&d.playlists.items||[];playlistInfo=pls.slice(0,3).map(p=>p.name).filter(Boolean).join(', ');}
-    return {nome:artist.name,bio,topBrani,simili,playlistInfo};
+    return {nome:artist.name,bio,topBrani,simili,playlistInfo,nAlbumTot,nScartati};
   }catch(e){return null;}
 }
 
@@ -1285,6 +1294,7 @@ async function buildArtistPool(artVerificati, statusEl){
   const angolo=angoli[Math.floor(Math.random()*angoli.length)];
   const artistiEspansiMap={};
   let bioText='';
+  diagVFC('Biografie lette: '+(artistiConCtx.length?artistiConCtx.map(x=>x.nome+' '+(x.ctx.bio?x.ctx.bio.length+' car.':'ASSENTE')).join(' · '):'nessun intorno trovato su Qobuz'));
   if(artistiConCtx.length>0){
     bioText=artistiConCtx.filter(({ctx})=>ctx.bio).map(({nome,ctx})=>nome+': '+ctx.bio).join('\n\n');
     if(bioText){
@@ -1292,12 +1302,21 @@ async function buildArtistPool(artVerificati, statusEl){
         const collabRes=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'Content-Type':'application/json','x-api-key':S.anthropicKey,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},body:JSON.stringify({model:'claude-haiku-4-5-20251001',max_tokens:900,messages:[{role:'user',content:'Da queste biografie musicali, estrai SOLO nomi di artisti che appaiono letteralmente nel testo — non aggiungere nomi che non sono scritti qui. Elenca fino a 12 nomi, distribuiti tra tutti gli artisti. Cerca: collaboratori, side projects, progetti paralleli, membri con carriere soliste. Angolo tematico: '+angolo+'. Escludi: '+artVerificati.join(', ')+'. Rispondi SOLO con JSON: {"artisti":[{"nome":"...","da":"nome_intorno_di_provenienza"},...]} massimo 15.\n\n'+bioText}]})});
         const collabData=await collabRes.json();registraUso('bio collaboratori','claude-haiku-4-5-20251001',collabData);
         const collabTxt=collabData.content[0].text;const collabJson=JSON.parse(collabTxt.slice(collabTxt.indexOf('{'),collabTxt.lastIndexOf('}')+1));
-        (collabJson.artisti||[]).forEach(a=>{if(a.nome&&a.da&&!isBlacklisted(a.nome))artistiEspansiMap[a.nome]=a.da;});
+        const scartatiBio=[];
+        (collabJson.artisti||[]).forEach(a=>{
+          if(!a.nome||!a.da||isBlacklisted(a.nome))return;
+          const src=artistiConCtx.find(x=>normalizeArtistName(x.nome)===normalizeArtistName(a.da));
+          const testo=normalize2(src&&src.ctx.bio?src.ctx.bio:bioText);
+          if(!testo.includes(normalize2(a.nome))){scartatiBio.push(a.nome);return;} // il nome deve stare davvero nella biografia
+          artistiEspansiMap[a.nome]=a.da;
+        });
+        diagVFC('Da biografia: '+(Object.keys(artistiEspansiMap).length?Object.entries(artistiEspansiMap).map(([n,d])=>n+' ← '+d).join(' · '):'nessun nome')+(scartatiBio.length?' · scartati (non nel testo): '+scartatiBio.join(', '):''));
         console.log('BIO ARTISTI:',Object.keys(artistiEspansiMap).length,Object.keys(artistiEspansiMap));
-      }catch(e){console.warn('Estrazione bio fallita:',e);}
+      }catch(e){console.warn('Estrazione bio fallita:',e);diagVFC('Estrazione dalle biografie FALLITA: '+(e&&e.message||e));}
     }
   }
   const nBio=Object.keys(artistiEspansiMap).length;
+  const bioNomi=new Set(Object.keys(artistiEspansiMap));
   const tettoSimili=Math.max(4,10-nBio); // poche bio → i simili riempiono; tante bio → solo 4 simili
   let nSimili=0;
   const intorniNorm=new Set(artVerificati.map(normalizeArtistName));
@@ -1313,7 +1332,7 @@ async function buildArtistPool(artVerificati, statusEl){
   console.log('Artisti da bio:',nBio,'| simili:',nSimili);
   if(statusEl)statusEl.textContent='Recupero brani affini…';
   const artistiEspansi=Object.keys(artistiEspansiMap);
-  const espansiCtxResults=await Promise.allSettled(artistiEspansi.slice(0,14).map(a=>getArtistContext(a)));
+  const espansiCtxResults=await Promise.allSettled(artistiEspansi.slice(0,14).map(a=>getArtistContext(a,true)));
   if(!S.token)return [];
   const poolCompleto=[];
   espansiCtxResults.forEach((res,i)=>{
@@ -1321,7 +1340,7 @@ async function buildArtistPool(artVerificati, statusEl){
       const ctx=res.value;
       const nomeArtista=artistiEspansi[i];
       const intornoOrigine=artistiEspansiMap[nomeArtista]||'';
-      const isSimile=!bioText||!bioText.includes(nomeArtista);
+      const isSimile=!bioNomi.has(nomeArtista);
       const nBrani=isSimile?8:15;
       const shuffled=[...ctx.topBrani.slice(0,30)].sort(()=>Math.random()-0.5).slice(0,nBrani);
       shuffled.forEach(b=>poolCompleto.push({...b,artista:ctx.nome||nomeArtista,_fonte:isSimile?'simile':'espanso',_via:intornoOrigine}));
@@ -1331,6 +1350,8 @@ async function buildArtistPool(artVerificati, statusEl){
     const shuffled=[...ctx.topBrani.slice(3,20)].sort(()=>Math.random()-0.5).slice(0,2);
     shuffled.forEach(b=>poolCompleto.push({...b,artista:ctx.nome||nome,_fonte:'intorno',_via:nome}));
   });
+  diagVFC('Artisti espansi: '+artistiEspansi.slice(0,14).map((a,i)=>{const x=espansiCtxResults[i];return a+' ('+(x.status==='fulfilled'&&x.value?x.value.topBrani.length+' brani':'non trovato')+')';}).join(' · '));
+  diagVFC('Scartati come compilation: '+[...artistiConCtx.map(x=>x.ctx),...espansiCtxResults.map(x=>x.status==='fulfilled'&&x.value).filter(Boolean)].reduce((n,c)=>n+(c.nScartati||0),0)+' brani');
   console.log('POOL:',poolCompleto.length,'brani | angolo:',angolo);
   console.log('Espansi:',[...new Set(poolCompleto.filter(b=>b._fonte!=='intorno').map(b=>b.artista))]);
   return diversificaPool(poolCompleto.filter(b=>!isBlacklisted(b.artista)));
