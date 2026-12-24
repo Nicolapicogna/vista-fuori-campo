@@ -405,7 +405,7 @@ textarea.input{resize:none;line-height:1.65;padding-top:10px}
     <div class="page-head-row">
       <div>
         <div class="page-title">Rilievo <em id="nextNumTitle">01</em></div>
-        <div class="page-app">Vista fuori campo · v18.4</div>
+        <div class="page-app">Vista fuori campo · v18.8</div>
       </div>
       <button class="pill-btn" onclick="overrideNum()">modifica</button>
     </div>
@@ -1006,6 +1006,66 @@ function classificaTraccia(t,nomeArtista,aid){
   return 'album';
 }
 
+// Biografia Qobuz: prima artist/page, poi artist/get senza extra. Restituisce anche cosa ha risposto Qobuz, per la diagnostica.
+// Seconda fonte: Wikipedia (inglese, poi italiano). Serve solo se Qobuz non dà la biografia.
+// La prima frase di una pagina dice cos'è: "è una band", "è un cantautore", "è un comune". Qui la leggo.
+function tipoWiki(intro){
+  const t=(intro||'').slice(0,300);
+  const mus=/\b(band|group|duo|trio|quartet|ensemble|collective|gruppo|complesso|formazione|singer-songwriter|singer|songwriter|vocalist|rapper|musician|composer|producer|disc jockey|DJ|guitarist|pianist|cantautore|cantautrice|cantante|musicista|compositore|chitarrista|pianista)\b/i.exec(t);
+  if(!mus)return '';
+  const no=/\b(album|song|single|film|novel|village|town|city|municipality|comune|footballer|calciatore|politician|politico|episode|series|serie)\b/i.exec(t);
+  if(no&&no.index<mus.index)return ''; // "Portishead è una cittadina…" prima di qualsiasi parola di musica
+  return /\b(band|group|duo|trio|quartet|ensemble|collective|gruppo|complesso|formazione)\b/i.test(mus[0])?'gruppo':'solista';
+}
+async function fetchBioWiki(nome){
+  const nn=normalize2(nome),info=[];
+  const titoloOk=t=>{const a=normalize2(t),b=normalize2(t.replace(/\s*\(.*\)/,''));return !!a&&(a.includes(nn)||(!!b&&nn.includes(b)));};
+  for(const lang of ['en','it']){
+    try{
+      const base='https://'+lang+'.wikipedia.org/w/api.php?format=json&origin=*&';
+      const q=await (await fetchWithTimeout(base+'action=query&list=search&srlimit=5&srsearch='+encodeURIComponent(nome+' musician OR band OR singer OR gruppo OR cantante'),{},12000)).json();
+      const hits=((q.query&&q.query.search)||[]).filter(x=>titoloOk(x.title));
+      if(!hits.length){info.push(lang+': pagina non trovata');continue;}
+      // prime frasi di tutti i candidati in una sola chiamata
+      const e1=await (await fetchWithTimeout(base+'action=query&prop=extracts&exintro=1&explaintext=1&exlimit=max&exchars=450&pageids='+hits.map(x=>x.pageid).join('|'),{},12000)).json();
+      const pg=(e1.query&&e1.query.pages)||{};
+      let scelto=null;const scartate=[];
+      for(const h of hits){
+        const intro=((pg[h.pageid]||{}).extract||'').replace(/\s+/g,' ').trim();
+        const tipo=tipoWiki(intro);
+        if(tipo){scelto={h,tipo};break;}
+        scartate.push(h.title);
+      }
+      if(!scelto){info.push(lang+': nessuna pagina di musicista o gruppo ('+scartate.slice(0,3).join(', ')+')');continue;}
+      const e2=await (await fetchWithTimeout(base+'action=query&prop=extracts&explaintext=1&exsectionformat=plain&pageids='+scelto.h.pageid,{},12000)).json();
+      const testo=(((Object.values((e2.query&&e2.query.pages)||{})[0]||{}).extract)||'').replace(/\s+/g,' ').trim();
+      if(!testo){info.push(lang+': testo vuoto');continue;}
+      return {bio:testo.slice(0,4500),info:'via Wikipedia '+lang+': '+scelto.h.title+' ('+scelto.tipo+')'};
+    }catch(e){info.push(lang+': errore di rete');}
+  }
+  return {bio:'',info:info.join(' / ')};
+}
+
+async function fetchBioQobuz(aid,nome){
+  const base='https://vfc-proxy.nicola-picogna.workers.dev/?url=https://www.qobuz.com/api.json/0.2/';
+  const vie=[['page','artist/page?artist_id='+aid+'&app_id='+S.appId],['get','artist/get?artist_id='+aid+'&app_id='+S.appId]];
+  const info=[];
+  for(const [nome,q] of vie){
+    try{
+      const res=await fetchWithTimeout(base+q,{headers:{'X-User-Auth-Token':S.token}},15000);
+      const d=await res.json();
+      if(d.code===401)return {scaduto:true,bio:'',info:''};
+      const b=d.biography;
+      const testo=b&&typeof b==='object'?(b.content||b.summary||''):(typeof b==='string'?b:'');
+      if(testo&&testo.trim())return {bio:testo.replace(/<[^>]+>/g,' ').replace(/\s+/g,' ').trim().slice(0,3500),info:'via '+nome};
+      info.push(nome+': '+(d.code?'codice '+d.code+(d.message?' '+String(d.message).slice(0,40):''):(b===undefined?'senza campo biografia':'biografia vuota')));
+    }catch(e){info.push(nome+': errore');}
+  }
+  const w=await fetchBioWiki(nome);
+  if(w.bio)return w;
+  return {bio:'',info:info.join(' / ')+' / Wikipedia '+w.info};
+}
+
 async function getArtistContext(artistName,strict){
   try{
     const searchRes=await fetchWithTimeout(
@@ -1021,13 +1081,13 @@ async function getArtistContext(artistName,strict){
     if(!artist)return null;
     const aid=artist.id;
     const [detailRes,tracksRes,similarRes,playlistRes]=await Promise.allSettled([
-      fetchWithTimeout(`https://vfc-proxy.nicola-picogna.workers.dev/?url=https://www.qobuz.com/api.json/0.2/artist/get?artist_id=${aid}&extra=biography&app_id=${S.appId}`,{headers:{'X-User-Auth-Token':S.token}},15000),
+      fetchBioQobuz(aid,artist.name),
       fetchWithTimeout(`https://vfc-proxy.nicola-picogna.workers.dev/?url=https://www.qobuz.com/api.json/0.2/artist/get?artist_id=${aid}&extra=tracks&limit=100&app_id=${S.appId}`,{headers:{'X-User-Auth-Token':S.token}},15000),
       fetchWithTimeout(`https://vfc-proxy.nicola-picogna.workers.dev/?url=https://www.qobuz.com/api.json/0.2/artist/getSimilarArtists?artist_id=${aid}&limit=8&app_id=${S.appId}`,{headers:{'X-User-Auth-Token':S.token}},15000),
       fetchWithTimeout(`https://vfc-proxy.nicola-picogna.workers.dev/?url=https://www.qobuz.com/api.json/0.2/artist/get?artist_id=${aid}&extra=playlists&limit=5&app_id=${S.appId}`,{headers:{'X-User-Auth-Token':S.token}},15000),
     ]);
-    let bio='',topBrani=[],simili=[],playlistInfo='',nAlbumTot=0,nScartati=0;
-    if(detailRes.status==='fulfilled'){const d=await detailRes.value.json();if(d.code===401){tokenScaduto();return null;}bio=d.biography&&(d.biography.content||d.biography.summary)?(d.biography.content||d.biography.summary).replace(/<[^>]+>/g,'').slice(0,3500):'';}
+    let bio='',bioInfo='',topBrani=[],simili=[],playlistInfo='',nAlbumTot=0,nScartati=0;
+    if(detailRes.status==='fulfilled'){const o=detailRes.value;if(o.scaduto){tokenScaduto();return null;}bio=o.bio;bioInfo=o.info;}else{bioInfo='errore di rete';}
     if(tracksRes.status==='fulfilled'){const d=await tracksRes.value.json();if(d.code===401){tokenScaduto();return null;}const items=d.tracks&&d.tracks.items||[];
       const cls=items.map(x=>({x,k:classificaTraccia(x,artist.name,aid)}));nAlbumTot=cls.filter(o=>o.k==='album').length;nScartati=cls.filter(o=>o.k==='compilation').length;
       let sc=cls.filter(o=>o.k==='album');
@@ -1037,7 +1097,7 @@ async function getArtistContext(artistName,strict){
       topBrani=sc.slice(0,60).map(o=>{const t=o.x;return {id:t.id,titolo:t.title,album:t.album?t.album.title:'',durata:Math.floor(t.duration/60)+':'+(t.duration%60).toString().padStart(2,'0')};});}
     if(similarRes.status==='fulfilled'){const d=await similarRes.value.json();if(d.code===401){tokenScaduto();return null;}simili=(d.artists&&d.artists.items||[]).slice(0,5).map(a=>a.name);}
     if(playlistRes.status==='fulfilled'){const d=await playlistRes.value.json();if(d.code===401){tokenScaduto();return null;}const pls=d.playlists&&d.playlists.items||[];playlistInfo=pls.slice(0,3).map(p=>p.name).filter(Boolean).join(', ');}
-    return {nome:artist.name,bio,topBrani,simili,playlistInfo,nAlbumTot,nScartati};
+    return {nome:artist.name,bio,bioInfo,topBrani,simili,playlistInfo,nAlbumTot,nScartati};
   }catch(e){return null;}
 }
 
@@ -1294,7 +1354,7 @@ async function buildArtistPool(artVerificati, statusEl){
   const angolo=angoli[Math.floor(Math.random()*angoli.length)];
   const artistiEspansiMap={};
   let bioText='';
-  diagVFC('Biografie lette: '+(artistiConCtx.length?artistiConCtx.map(x=>x.nome+' '+(x.ctx.bio?x.ctx.bio.length+' car.':'ASSENTE')).join(' · '):'nessun intorno trovato su Qobuz'));
+  diagVFC('Biografie lette: '+(artistiConCtx.length?artistiConCtx.map(x=>x.nome+' '+(x.ctx.bio?x.ctx.bio.length+' car. '+x.ctx.bioInfo:'ASSENTE ('+(x.ctx.bioInfo||'?')+')')).join(' · '):'nessun intorno trovato su Qobuz'));
   if(artistiConCtx.length>0){
     bioText=artistiConCtx.filter(({ctx})=>ctx.bio).map(({nome,ctx})=>nome+': '+ctx.bio).join('\n\n');
     if(bioText){
@@ -1690,7 +1750,7 @@ REGOLE DI MONTAGGIO:
 3. Durata: la somma dei brani (bonus esclusa) deve stare tra ${c.dur.min} e ${c.dur.max} minuti. Di norma servono ${nMin}-${nMax} brani: usa quanti ne servono per RIEMPIRE il tempo, senza lasciare silenzio.
 4. I candidati con "obbligatorio": true DEVONO essere inclusi.
 5. Non usare due brani consecutivi con la stessa funzione narrativa né troppo simili.
-6. Evita salti gratuiti di energia, ma non rendere la curva perfettamente liscia: servono almeno 1-2 cambi di direzione percepibili.
+6. Evita salti gratuiti di energia, ma non rendere la curva perfettamente liscia: servono almeno 1-2 cambi di direzione percepibili. L'intensità di un brano è la media di tensione ed energia dei candidati. Il primo brano deve avere intensità vicina a ${((c.arco[0].tensione+c.arco[0].movimento)/2).toFixed(1)}. Tra due brani consecutivi la differenza di intensità non supera 3 punti, salvo una deviazione voluta. A metà della sequenza non restare né troppo sotto né troppo sopra la curva.
 7. Il brano più intenso NON è automaticamente l'ultimo; il più bello NON è automaticamente il centro.
 8. Inserisci almeno una deviazione significativa se i candidati lo consentono, e dai-le una conseguenza: il brano successivo deve far capire perché era necessaria.
 9. L'ultimo brano deve lasciare una trasformazione, non solo "chiudere bene".
@@ -1742,6 +1802,53 @@ function problemiMontaggioVFC(pl,c,cand){
   if(tot<c.dur.min-1)p.push(`La durata totale (bonus esclusa) è ${tot.toFixed(1)} min, sotto il target ${c.dur.min}–${c.dur.max}: usa più brani o brani più lunghi.`);
   else if(tot>c.dur.max+2)p.push(`La durata totale (bonus esclusa) è ${tot.toFixed(1)} min, sopra il target ${c.dur.min}–${c.dur.max}: usa meno brani o brani più corti.`);
   return p.join(' ');
+}
+
+// Misura la sequenza contro la curva (intensità = media di tensione ed energia dei candidati, 0-10).
+function curvaVFC(pl,c,cand){
+  const byId=new Map(cand.map(x=>[x.pool_idx,x]));
+  const nb=pl.brani.filter(b=>!b.bonus),m=nb.length;
+  if(m<3)return {pen:0,txt:'',v:[],t:[]};
+  const tg=costruisciArcoVFC(S.dir,m).map(a=>(a.tensione+a.movimento)/2);
+  const v=nb.map(b=>{
+    const k=byId.get(b.pool_idx);if(!k)return null;
+    const xs=[Number(k.tensione),Number(k.energia)].filter(Number.isFinite);
+    return xs.length?xs.reduce((a,x)=>a+x,0)/xs.length:null;
+  });
+  const nm=i=>'pos '+(i+1)+' "'+nb[i].titolo+'"';
+  const f=x=>x.toFixed(1);
+  const p=[];let pen=0;
+  if(v[0]!=null&&Math.abs(v[0]-tg[0])>2.5){
+    p.push(`La partenza è ${v[0]>tg[0]?'troppo forte':'troppo debole'}: ${nm(0)} ha intensità ${f(v[0])}, la curva chiede circa ${f(tg[0])}.`);
+    pen+=Math.abs(v[0]-tg[0]);
+  }
+  for(let i=1;i<m;i++){
+    if(v[i]==null||v[i-1]==null)continue;
+    const d=Math.abs(v[i]-v[i-1]),dt=Math.abs(tg[i]-tg[i-1]);
+    if(d>3.5&&d>dt+2){
+      p.push(`Salto di intensità troppo brusco tra ${nm(i-1)} (${f(v[i-1])}) e ${nm(i)} (${f(v[i])}): riordina o inserisci un brano intermedio.`);
+      pen+=d-dt-1;
+    }
+  }
+  const a=Math.floor(m/3),z=Math.ceil(2*m/3),mid=[];
+  for(let i=a;i<z;i++)if(v[i]!=null)mid.push(v[i]-tg[i]);
+  if(mid.length){
+    const me=mid.reduce((x,y)=>x+y,0)/mid.length;
+    if(Math.abs(me)>2.5){
+      p.push(`A metà la sequenza è ${me>0?'troppo intensa':'troppo lenta e debole'} rispetto alla curva (scarto medio ${f(Math.abs(me))}).`);
+      pen+=Math.abs(me);
+    }
+  }
+  if(m>=5){
+    let iv=-1,it=0;
+    v.forEach((x,i)=>{if(x!=null&&(iv<0||x>v[iv]))iv=i;});
+    tg.forEach((x,i)=>{if(x>tg[it])it=i;});
+    if(iv>=0&&Math.abs(iv-it)>1){
+      p.push(`Il punto più intenso è in pos ${iv+1}, la curva lo vuole intorno a pos ${it+1}.`);
+      pen+=Math.abs(iv-it);
+    }
+  }
+  return {pen,txt:p.join(' '),v,t:tg};
 }
 
 function completaDurataVFC(pl,c,cand){
@@ -1802,13 +1909,22 @@ async function montaRilievoVFC(c,cand){
   const model=S.model==='deep'?MODEL_DEEP:MODEL_FAST;
   let r=await chiamaClaudeJSON(model,promptMontaggioVFC(c,cand,''),2500,'montaggio');
   let pl=assemblaMontaggioVFC(r,c,cand);
-  let prob=problemiMontaggioVFC(pl,c,cand);
-  if(prob){
-    console.log('MONTAGGIO: ritento una volta —',prob);
+  const valuta=x=>{
+    const a=problemiMontaggioVFC(x,c,cand),cv=curvaVFC(x,c,cand);
+    return {txt:[a,cv.txt].filter(Boolean).join(' '),score:(a?10:0)+cv.pen,cv};
+  };
+  const mostra=cv=>cv.v.length?cv.v.map(x=>x==null?'?':x.toFixed(0)).join('-')+' (curva '+cv.t.map(x=>x.toFixed(0)).join('-')+')':'';
+  let val=valuta(pl);
+  diagVFC('Curva del montaggio: '+(mostra(val.cv)||'non misurabile')+(val.cv.txt?' · PROBLEMI: '+val.cv.txt:' · ok'));
+  if(val.txt){
+    console.log('MONTAGGIO: ritento una volta —',val.txt);
     try{
-      const r2=await chiamaClaudeJSON(model,promptMontaggioVFC(c,cand,prob),2500,'montaggio (correzione)');
+      const r2=await chiamaClaudeJSON(model,promptMontaggioVFC(c,cand,val.txt),2500,'montaggio (correzione)');
       const pl2=assemblaMontaggioVFC(r2,c,cand);
-      if(problemiMontaggioVFC(pl2,c,cand).length<=prob.length)pl=pl2;
+      const val2=valuta(pl2);
+      const tengo2=val2.score<=val.score;
+      diagVFC('Dopo la correzione: '+(mostra(val2.cv)||'non misurabile')+(val2.cv.txt?' · restano problemi':' · ok')+' · '+(tengo2?'uso la nuova sequenza':'tengo la prima'));
+      if(tengo2)pl=pl2;
     }catch(e){console.log('Secondo montaggio fallito, tengo il primo',e);}
   }
   // rete di sicurezza: i brani vincolati mancanti entrano comunque, prima dell'ultimo brano non-bonus
