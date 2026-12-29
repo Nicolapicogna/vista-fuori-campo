@@ -405,7 +405,7 @@ textarea.input{resize:none;line-height:1.65;padding-top:10px}
     <div class="page-head-row">
       <div>
         <div class="page-title">Rilievo <em id="nextNumTitle">01</em></div>
-        <div class="page-app">Vista fuori campo · v18.8</div>
+        <div class="page-app">Vista fuori campo · v19</div>
       </div>
       <button class="pill-btn" onclick="overrideNum()">modifica</button>
     </div>
@@ -1066,18 +1066,21 @@ async function fetchBioQobuz(aid,nome){
   return {bio:'',info:info.join(' / ')+' / Wikipedia '+w.info};
 }
 
-async function getArtistContext(artistName,strict){
+async function getArtistContext(artistName,strict,idNoto){
   try{
-    const searchRes=await fetchWithTimeout(
-      `https://vfc-proxy.nicola-picogna.workers.dev/?url=https://www.qobuz.com/api.json/0.2/catalog/search?query=${encodeURIComponent(artistName)}&limit=5&type=artists&app_id=${S.appId}`,
-      {headers:{'X-User-Auth-Token':S.token}},15000
-    );
-    const searchData=await searchRes.json();
-    if(searchData.code===401){tokenScaduto();return null;}
-    const arts=searchData.artists&&searchData.artists.items||[];
-    const nn=normalizeArtistName(artistName);
-    // preferisco il nome identico; per gli artisti presi dalle biografie niente omonimi approssimativi
-    const artist=arts.find(a=>normalizeArtistName(a.name)===nn)||(strict?null:arts[0]);
+    let artist=idNoto?{id:idNoto,name:artistName}:null; // v19: ID già verificato dalla scatola Wikipedia
+    if(!artist){
+      const searchRes=await fetchWithTimeout(
+        `https://vfc-proxy.nicola-picogna.workers.dev/?url=https://www.qobuz.com/api.json/0.2/catalog/search?query=${encodeURIComponent(artistName)}&limit=5&type=artists&app_id=${S.appId}`,
+        {headers:{'X-User-Auth-Token':S.token}},15000
+      );
+      const searchData=await searchRes.json();
+      if(searchData.code===401){tokenScaduto();return null;}
+      const arts=searchData.artists&&searchData.artists.items||[];
+      const nn=normalizeArtistName(artistName);
+      // preferisco il nome identico; per gli artisti presi dalle biografie niente omonimi approssimativi
+      artist=arts.find(a=>normalizeArtistName(a.name)===nn)||(strict?null:arts[0]);
+    }
     if(!artist)return null;
     const aid=artist.id;
     const [detailRes,tracksRes,similarRes,playlistRes]=await Promise.allSettled([
@@ -1238,7 +1241,7 @@ async function rigenera(pos){
     if(esclusiArtisti.includes(normalizeArtistName(newArtista)))throw new Error('artista escluso');
 
     // Aggiorna il brano nell'oggetto e nell'UI solo dopo aver superato i controlli
-    b.artista=newArtista;b.titolo=newTitolo;b.qobuzId=null;b._fonte='rigenerato';b._via='';b.motivazione='';
+    b.artista=newArtista;b.titolo=newTitolo;b.qobuzId=null;b._fonte='rigenerato';b._via='';b._prov='';b.motivazione='';
     const tfEl=document.getElementById('tf-'+pos);if(tfEl)tfEl.textContent=provenienzaTxt(b);
     updateTrackUI(pos,newTitolo,'','');
     el.closest('.track').querySelector('.track-artist').textContent=newArtista;
@@ -1349,15 +1352,31 @@ async function buildArtistPool(artVerificati, statusEl){
   ctxResults.forEach((res,i)=>{
     if(res.status==='fulfilled'&&res.value)artistiConCtx.push({nome:artVerificati[i],ctx:res.value});
   });
+  S.wikiProv={};
+  const wikiId={};
+  const artistiEspansiMap={};
+  if(statusEl)statusEl.textContent='Nomi da Wikipedia…';
+  try{
+    const w=await cercaNomiWiki(artVerificati);
+    if(!S.token)return [];
+    if(w){
+      w.scelti.forEach(c=>{
+        artistiEspansiMap[c.qNome]=c.radice;
+        wikiId[c.qNome]=c.artistId;
+        S.wikiProv[normalizeArtistName(c.qNome)]=provWiki(c);
+      });
+      diagVFC(`Pool Wikipedia: ${w.r.nomi.length} nomi, ${w.scelti.length} scelti, ${w.r.secondi} s${w.r.tempoScaduto?' (fermato)':''} · ${artVerificati.map(i=>i+' '+w.r.nomi.filter(c=>c.radice===i).length).join(', ')}${w.r.omonimi.length?' · omonimi scartati: '+w.r.omonimi.join(', '):''}${w.r.falliti.length?' · non letti: '+w.r.falliti.join(' / '):''}`);
+    }
+  }catch(e){console.warn('Wikipedia fallita:',e);diagVFC('Pool Wikipedia FALLITO: '+(e&&e.message||e));}
+  const nWiki=Object.keys(artistiEspansiMap).length;
   if(statusEl)statusEl.textContent='Lettura biografie…';
   const angoli=['il lato più oscuro e rarefatto','il lato più ritmico e ipnotico','il lato più melodico e sospeso','il lato più sperimentale e di confine','il lato più intimo e documentaristico','il lato più industriale e teso'];
   const angolo=angoli[Math.floor(Math.random()*angoli.length)];
-  const artistiEspansiMap={};
   let bioText='';
   diagVFC('Biografie lette: '+(artistiConCtx.length?artistiConCtx.map(x=>x.nome+' '+(x.ctx.bio?x.ctx.bio.length+' car. '+x.ctx.bioInfo:'ASSENTE ('+(x.ctx.bioInfo||'?')+')')).join(' · '):'nessun intorno trovato su Qobuz'));
   if(artistiConCtx.length>0){
     bioText=artistiConCtx.filter(({ctx})=>ctx.bio).map(({nome,ctx})=>nome+': '+ctx.bio).join('\n\n');
-    if(bioText){
+    if(bioText&&nWiki<5){ // riserva Haiku: solo se Wikipedia dà meno di 5 nomi
       try{
         const collabRes=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'Content-Type':'application/json','x-api-key':S.anthropicKey,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},body:JSON.stringify({model:'claude-haiku-4-5-20251001',max_tokens:900,messages:[{role:'user',content:'Da queste biografie musicali, estrai SOLO nomi di artisti che appaiono letteralmente nel testo — non aggiungere nomi che non sono scritti qui. Elenca fino a 12 nomi, distribuiti tra tutti gli artisti. Cerca: collaboratori, side projects, progetti paralleli, membri con carriere soliste. Angolo tematico: '+angolo+'. Escludi: '+artVerificati.join(', ')+'. Rispondi SOLO con JSON: {"artisti":[{"nome":"...","da":"nome_intorno_di_provenienza"},...]} massimo 15.\n\n'+bioText}]})});
         const collabData=await collabRes.json();registraUso('bio collaboratori','claude-haiku-4-5-20251001',collabData);
@@ -1368,6 +1387,8 @@ async function buildArtistPool(artVerificati, statusEl){
           const src=artistiConCtx.find(x=>normalizeArtistName(x.nome)===normalizeArtistName(a.da));
           const testo=normalize2(src&&src.ctx.bio?src.ctx.bio:bioText);
           if(!testo.includes(normalize2(a.nome))){scartatiBio.push(a.nome);return;} // il nome deve stare davvero nella biografia
+          if(nWiki&&Object.keys(artistiEspansiMap).length>=WIKI_POSTI)return;
+          if(Object.keys(artistiEspansiMap).some(x=>normalizeArtistName(x)===normalizeArtistName(a.nome)))return;
           artistiEspansiMap[a.nome]=a.da;
         });
         diagVFC('Da biografia: '+(Object.keys(artistiEspansiMap).length?Object.entries(artistiEspansiMap).map(([n,d])=>n+' ← '+d).join(' · '):'nessun nome')+(scartatiBio.length?' · scartati (non nel testo): '+scartatiBio.join(', '):''));
@@ -1392,7 +1413,7 @@ async function buildArtistPool(artVerificati, statusEl){
   console.log('Artisti da bio:',nBio,'| simili:',nSimili);
   if(statusEl)statusEl.textContent='Recupero brani affini…';
   const artistiEspansi=Object.keys(artistiEspansiMap);
-  const espansiCtxResults=await Promise.allSettled(artistiEspansi.slice(0,14).map(a=>getArtistContext(a,true)));
+  const espansiCtxResults=await Promise.allSettled(artistiEspansi.slice(0,14).map(a=>getArtistContext(a,true,wikiId[a])));
   if(!S.token)return [];
   const poolCompleto=[];
   espansiCtxResults.forEach((res,i)=>{
@@ -1496,6 +1517,7 @@ function provenienzaTxt(b){
   if(b.pinned||b._fonte==='vincolato')return 'vincolato da te';
   if(b._fonte==='intorno')return 'intorno originale';
   if(b._fonte==='simile')return 'simile a '+(b._via||'—');
+  if(b._prov&&b._fonte==='espanso')return b._prov;
   if(b._via)return 'via bio di '+b._via;
   return '';
 }
@@ -2075,6 +2097,7 @@ async function generatePlaylist(){
 }
 
 async function renderResult(pl){
+  (pl.brani||[]).forEach(b=>{const p=S.wikiProv&&S.wikiProv[normalizeArtistName(b.artista)];if(p&&b._fonte==='espanso')b._prov=p;});
   document.getElementById('rTitle').textContent=pl.titolo;
   document.getElementById('rSub').textContent=pl.sottotitolo;
   document.getElementById('rDesc').textContent=pl.descrizione;
@@ -2340,5 +2363,848 @@ function copyExport(){navigator.clipboard.writeText(document.getElementById('exp
 let toastT;
 function toast(m){const el=document.getElementById('toast');el.textContent=m;el.classList.add('show');clearTimeout(toastT);toastT=setTimeout(()=>el.classList.remove('show'),2600);}
 </script>
+<script>
+/* ====================== v19 — SCATOLA WIKIPEDIA (regole di Wikipedia322) ====================== */
+window.PoolWiki=(function(){
+'use strict';
+const WIKI=lang=>`https://${lang}.wikipedia.org/w/api.php`;
+const QOBUZ='https://vfc-proxy.nicola-picogna.workers.dev/?url=https://www.qobuz.com/api.json/0.2/';
+const APP_ID='798273057';
+const TIMEOUT=12000;
 
+const SECTION_RELEVANCE=/member|personnel|style|influence|collabor|career|history|biography|discograph|see also|side project|solo project|parallel project|related project|other project|stile|influen|carriera|storia|biografia|formazione|progett/i;
+const POOL_TYPES_MEDIA=new Set(['Membro di un gruppo','Collaboratore','Progetto parallelo','Carriera solista','Progetto di un membro']);
+const BAD_TITLE=/(?:\bdiscograph(?:y|ies)\b|discografia|\blist of\b|\b(lists? of)\b|\bawards?\b|premi|filmography|videography|bibliography|\btours?\b|\bsingles?\b|\bcharts?\b|chart history|awards and nominations|records and achievements|\b(disambiguation)\b)/i;
+const BAD_ENTITY_INTRO=/^\s*["'']?[^.!?]{1,180}\b(?:is|was)\s+(?:a|an|the)\s+(?:(?:\d{4}\s+)?(?:debut|studio|live|compilation|soundtrack|concert|solo|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\s+)?(?:song|single|album|EP|extended play|mixtape|soundtrack|studio album|live album|documentary film|film|collection of|compilation of|DVD|book|short films)\b/i;
+const NON_MEMBRI=/\b(synthesizer|programming|engineer|guitar|bass|drums|vocals|keyboards|percussion|effects|ondes|martenot|producer|mixer|arrangement|composer|soundtrack|instrument|audio)\b/i;
+const NON_MUSICISTA=/\b(painter|filmmaker|film director|photographer|novelist|writer|author|visual artist|graphic artist|illustrator|architect|sculptor|comics artist|cartoonist)\b/i;
+
+let ACTIVE_POOL_TYPES=new Set(['Progetto di un membro','Carriera solista','Collaboratore','Progetto parallelo']);
+let ACTIVE_DIRS=new Set(['intorno→target']);
+let qobuzToken=null;
+const setStatus=()=>{};
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const norm=s=>(s||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9 ]/g,'').replace(/\s+/g,' ').trim();
+const normArt=s=>(s||'').trim().toLowerCase().replace(/\s+/g,' ');
+const escapeRe=s=>String(s).replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+let errori=0;
+async function fetchJSON(url,opts={},ms=TIMEOUT){
+  const c=new AbortController(),t=setTimeout(()=>c.abort(),ms);
+  try{
+    const r=await fetch(url,{...opts,signal:c.signal});
+    if(!r.ok)throw new Error(`HTTP ${r.status}`);
+    const d=await r.json();
+    if(d.error)throw new Error(d.error.info||'API error');
+    return d;
+  }catch(e){
+    if(e.name==='AbortError')throw new Error(`timeout ${ms/1000}s`);
+    throw e;
+  }finally{clearTimeout(t);}
+}
+async function wikiAPI(lang,params){
+  const url=new URL(WIKI(lang));
+  Object.entries({...params,format:'json',formatversion:2,origin:'*'}).forEach(([k,v])=>url.searchParams.set(k,v));
+  return fetchJSON(url);
+}
+async function qobuzAPI(path){
+  const url=QOBUZ+path+(path.includes('?')?'&':'?')+'app_id='+APP_ID;
+  const h=qobuzToken?{'X-User-Auth-Token':qobuzToken}:{};
+  return fetchJSON(url,{headers:h},15000);
+}
+
+function cleanMarkup(s=''){
+  return s.replace(/<!--[\s\S]*?-->/g,' ')
+    .replace(/<ref\b[^>]*\/\s*>/gi,' ').replace(/<ref\b[^>]*>[\s\S]*?<\/ref>/gi,' ')
+    .replace(/<[^>]+>/g,' ').replace(/\{\{[^{}]*\}\}/g,' ')
+    .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g,'$2').replace(/\[\[([^\]]+)\]\]/g,'$1')
+    .replace(/\[(https?:\/\/\S+)\s([^\]]+)\]/g,'$2').replace(/'{2,}/g,'')
+    .replace(/&nbsp;/g,' ').replace(/&amp;/g,'&').replace(/&quot;/g,'"')
+    .replace(/\s+/g,' ').trim();
+}
+function stripInfobox(text){
+  let r=text,g=0;
+  while(g++<5){
+    const m=r.match(/\{\{\s*Infobox\b/i); if(!m)break;
+    let d=0,j=m.index;
+    while(j<r.length){
+      if(r.startsWith('{{',j)){d++;j+=2;}
+      else if(r.startsWith('}}',j)){d--;j+=2;if(d===0)break;}
+      else j++;
+    }
+    r=r.slice(0,m.index)+'\n'+r.slice(j);
+  }
+  return r;
+}
+function splitSections(wikitext){
+  const lines=wikitext.split(/\r?\n/),out=[],stack=[];
+  let cur={title:'Introduzione',level:0,parent:null,raw:[]};
+  for(const line of lines){
+    const m=line.match(/^(={2,6})\s*(.*?)\s*\1\s*$/);
+    if(m){
+      if(cur.raw.length||cur.level===0)out.push(cur);
+      const level=m[1].length;
+      while(stack.length&&stack[stack.length-1].level>=level)stack.pop();
+      cur={title:cleanMarkup(m[2]),level,parent:stack.length?stack[stack.length-1].title:null,raw:[]};
+      stack.push({title:cur.title,level});
+    }else cur.raw.push(line);
+  }
+  if(cur.raw.length)out.push(cur);
+  return out.map(s=>{
+    let raw=s.raw;
+    if(s.level===0)raw=stripInfobox(s.raw.join('\n')).split('\n');
+    return {...s,raw,text:cleanMarkup(raw.join('\n'))};
+  });
+}
+const isRelevantSection=s=>s.level===0||SECTION_RELEVANCE.test(s.title)||(s.parent&&SECTION_RELEVANCE.test(s.parent));
+
+function stripTemplates(src=''){
+  let out='';
+  for(let i=0;i<src.length;){
+    if(src.startsWith('<!--',i)){const e=src.indexOf('-->',i+4);i=e<0?src.length:e+3;continue;}
+    if(src.startsWith('{{',i)){
+      let d=1,j=i+2;
+      while(j<src.length&&d){
+        if(src.startsWith('{{',j)){d++;j+=2;}
+        else if(src.startsWith('}}',j)){d--;j+=2;}
+        else j++;
+      }
+      out+=' ';i=j;continue;
+    }
+    out+=src[i++];
+  }
+  return out;
+}
+function findSentence(src,idx){
+  const before=src.slice(0,idx);
+  const bs=[...before.matchAll(/[.!?](?:["'’”»)\]]*)\s+|\n{2,}/g)];
+  const left=bs.length?bs[bs.length-1].index+bs[bs.length-1][0].length:0;
+  const after=src.slice(idx);
+  const next=after.search(/[.!?](?:["'’”»)\]]*)\s+|\n{2,}/);
+  const right=next>=0?idx+next:Math.min(src.length,idx+520);
+  let raw=src.slice(left,right).replace(/\n+/g,' ').trim();
+  if(raw.length>700){const r=Math.max(0,idx-left-300);raw='…'+raw.slice(r,r+600)+'…';}
+  return cleanMarkup(raw).replace(/\s+/g,' ').trim();
+}
+function extractLinks(section){
+  let raw=stripTemplates(section.raw.join('\n'));
+  raw=raw.replace(/<!--[\s\S]*?-->/g,' ').replace(/<ref\b[^>]*>[\s\S]*?<\/ref>/gi,' ').replace(/<ref\b[^>]*\/\s*>/gi,' ');
+  const out=[],re=/\[\[([^\]]+)\]\]/g;let m;
+  while((m=re.exec(raw))!==null){
+    const inner=m[1]; if(inner.startsWith(':'))continue;
+    const parts=inner.split('|');
+    const target=parts[0].split('#')[0].trim().replace(/_/g,' ');
+    const display=(parts[1]||parts[0]).split('|')[0].trim();
+    if(!target||target.includes(':')||target.length<2)continue;
+    const ls=raw.lastIndexOf('\n',m.index-1)+1;
+    const le0=raw.indexOf('\n',m.index), le=le0<0?raw.length:le0;
+    const line=raw.slice(ls,le).trim();
+    const heads=[...raw.slice(0,ls).matchAll(/'''([^'\n]{2,100})'''/g)];
+    const sub=heads.length?cleanMarkup(heads[heads.length-1][1]):'';
+    const isList=/^[*#;:]/.test(line);
+    let sent=isList?cleanMarkup(line):findSentence(raw,m.index);
+    if(isList&&sub)sent=`${sub} — ${sent}`;
+    if(!sent)continue;
+    const cs=sub&&heads.length?Math.max(ls-180,heads[heads.length-1].index):ls;
+    const span=raw.slice(cs,Math.min(raw.length,le+1)).trim().slice(0,700);
+    out.push({target,display,sentence:sent,section:section.title,parentSection:section.parent||'',subsection:sub,lineText:line,sourceSpan:span});
+  }
+  return out;
+}
+
+function classifySeeAlso(sentence){
+  const clean=sentence.replace(/^[*-]\s*/,'').trim();
+  const m=clean.match(/^([A-ZÀ-Ý][\w\s.''\-–&()]+?)\s*,\s*(.+)$/);
+  if(!m)return {type:'Non classificata',confidence:'bassa',score:10,reason:'See also senza descrizione.'};
+  const d=m[2].toLowerCase();
+  if(/\b(musical project|music project|side project|band|group|duo|trio|project with)\b/.test(d))return {type:'Progetto parallelo',confidence:'alta',score:82,reason:'See also: "project/band".'};
+  if(/\b(solo album|debut solo|solo career|solo work)\b/.test(d))return {type:'Carriera solista',confidence:'alta',score:80,reason:'See also: "solo".'};
+  if(/\b(singer|musician|guitarist|composer|producer|drummer|bassist|singer-songwriter|rapper|dj|keyboardist|pianist)\b/.test(d))return {type:'Collaboratore',confidence:'media',score:65,reason:'See also: ruolo musicale.'};
+  if(/\b(album|song|EP|single|record|soundtrack)\b/.test(d))return {type:'Partecipazione a un album',confidence:'media',score:55,reason:'See also: album/song.'};
+  if(/\b(record label|label|records)\b/.test(d))return {type:'Etichetta discografica',confidence:'media',score:45,reason:'See also: etichetta.'};
+  return {type:'Non classificata',confidence:'bassa',score:10,reason:'See also: descrizione generica.'};
+}
+
+const SECTION_DIRECT=[
+  {re:/^(collaborators?|recurring collaborators?|guest musicians?|session musicians?|additional musicians?|touring musicians?|collaboratori|ospiti)$/i,type:'Collaboratore',score:82,reason:'Sezione dedicata ai collaboratori.'},
+  {re:/^(band members?|members?|current members?|former members?|past members?|founding members?|original members?|line-?up|membri|formazione)$/i,type:'Membro di un gruppo',score:86,reason:'Sezione dedicata ai membri.'},
+  {re:/^(side projects?|solo projects?|parallel projects?|related projects?|other projects?)$/i,type:'Progetto parallelo',score:80,reason:'Sezione dedicata ai progetti paralleli.'}
+];
+
+function directSection(secRaw,opts){
+  for(const sd of SECTION_DIRECT){
+    if(sd.re.test(secRaw)){
+      const line=(opts.lineText||'').toLowerCase();
+      if(/^other projects?$/i.test(secRaw)&&!/^[*#;:]/.test(opts.lineText||''))return null;
+      if(sd.type==='Membro di un gruppo'&&/\b(guest|session|touring|additional)\b/i.test(line))
+        return {type:'Collaboratore',confidence:'alta',score:84,reason:'Sezione membri ma la riga indica un collaboratore.'};
+      return {type:sd.type,confidence:'alta',score:sd.score,reason:sd.reason};
+    }
+  }
+  if(/^personnel$/i.test(secRaw)){
+    if(opts.sourcePageType==='Opera musicale')return {type:'Partecipazione a un album',confidence:'alta',score:82,reason:'Sezione Personnel di un album.'};
+    return {type:'Collaboratore',confidence:'alta',score:80,reason:'Sezione Personnel.'};
+  }
+  return null;
+}
+
+const MEMBER_PROJECT_VERB=/\b(formed|founded|started|launched|debuted|co-founded|created|established)\b/gi;
+const MEMBER_PROJECT_NOUN=/\b(own band|own group|own project|his band|her band|their band|solo (?:studio )?album|solo career|solo project|solo work|side project|parallel project|new band|new group|new project|debut solo (?:studio )?album|first solo)\b/i;
+const SOLO_CAREER_RE=/\b(solo (?:studio )?album|solo career|solo work|solo project|debut solo (?:studio )?album|as a solo artist|solo recordings?|carriera solista|album solista|da solista)\b/i;
+const PERSON_NAME_RE=/^[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+$/;
+
+function classifyMemberRelation(sentence,targetDisplay,membriNoti){
+  if(!sentence||!targetDisplay||!membriNoti?.length)return null;
+  const s=sentence.toLowerCase(),td=targetDisplay.toLowerCase();
+  if(!s.includes(td))return null;
+  const hasMember=membriNoti.some(m=>m&&s.includes(m.toLowerCase()));
+  if(!hasMember)return null;
+
+  const isPersonName=PERSON_NAME_RE.test(targetDisplay.trim());
+  const hasProjectWord=/\b(band|group|project|album|ep|mixtape|soundtrack|duo|trio|solo)\b/i.test(s);
+  if(isPersonName&&!hasProjectWord)return null;
+
+  if(SOLO_CAREER_RE.test(s))return {type:'Carriera solista',confidence:'alta',score:88,reason:'Carriera solista di un membro dell\'intorno.'};
+  if(MEMBER_PROJECT_NOUN.test(s))return {type:'Progetto di un membro',confidence:'alta',score:88,reason:'Progetto personale di un membro dell\'intorno.'};
+
+  MEMBER_PROJECT_VERB.lastIndex=0;
+  let vm;
+  while((vm=MEMBER_PROJECT_VERB.exec(s))!==null){
+    const vPos=vm.index;
+    const tPos=s.indexOf(td);
+    const before=s.slice(Math.max(0,vPos-40),vPos);
+    const memberBefore=membriNoti.some(m=>m&&before.includes(m.toLowerCase()));
+    if(memberBefore&&tPos>vPos&&tPos-vPos<80){
+      return {type:'Progetto di un membro',confidence:'alta',score:88,reason:'Progetto personale di un membro dell\'intorno.'};
+    }
+  }
+  return null;
+}
+
+const PATTERNS=[
+  {type:'Membro di un gruppo',p:[/\b(current|former|founding|original)\s+(member|members)\b/,/\b(member|members) of\b/,/\b(vocalist|guitarist|bassist|drummer|keyboardist|pianist|saxophonist|trumpeter|trombonist)\s+(of|for)\b/,/\b(membro|membri) (dei?|del)\b/,/\bcomponente (dei?|del)\b/,/\bfondat[oaie]? da\b/]},
+  {type:'Collaboratore',p:[
+    /\b(collaborat(?:e|ed|es|ing|ion|or)|worked with|recorded with|guest (?:on|appearance)|featured (?:on|with)|duet with)\b/,
+    /\bjoined (?:the|his|her)?\s*\S*\s*(band|group|quintet|quartet|trio|orchestra|ensemble)\b/,
+    /\b(hired by|played with|toured with|touring with|session (?:for|with)|recruited|sideman|performed with|appeared with|played in|recorded as)\b/,
+    /\b(supported|supporting|opened for|opening act for|shared the stage with|opened the show for)\b/,
+    /\bwith\s+(?:the\s+)?(?:his\s+|her\s+)?\S+\s*(?:'s|’s)\s+(band|quintet|quartet|trio|group|orchestra|ensemble)\b/,
+    /\brecorded (?:the (?:song|track|cover)|a cover of)\b.+\bwith\b/,
+    /\bappeared on\b.+\b(track|album|song|record)\b/,
+    /\b(collaborat[oaie]|ha collaborato|insieme a|ospite di)\b/,
+    /\bcontributed (?:vocals|guitar|bass|drums|keyboards|piano|saxophone|trumpet|trombone|strings|arrangement)\b/
+  ]},
+  {type:'Progetto parallelo',p:[/\b(side project|parallel project|solo project|other project|musical project|music project)\b/,/\b(co-?founded|formed|debuted|launched|started)\s+(?:the|a|an)?\s*(band|group|project|duo|trio)\b/,/\bnew (band|group|project)\b/,/\b(?:his|her|their) (?:own )?(band|group|project)\b/]},
+  {type:'Carriera solista',p:[/\b(released|recorded)\s+(?:their|his|her)\s+(?:debut\s+)?solo (album|ep|single)\b/,/\bsolo (album|career|work|recordings?)\b/,/\bdebut solo album\b/,/\bas a solo artist\b/,/\b(carriera solista|album solista|da solista)\b/]},
+  {type:'Influenza musicale',p:[/\b(influenc(?:e|ed|es|ing)|inspiration|inspired by|influenced by)\b/,/\b(influenz[ae]|ispirat[oaie] da)\b/]},
+  {type:'Riferimento stilistico',p:[/\b(compared to|reminiscent of|echoes of|sounds like|resembling)\b/,/\b(paragonat[oaie] a|simile a|richiama|ricorda il suono)\b/]},
+  {type:'Produzione musicale',p:[/\b(produced by|producer for|production work|co-produced|produced (?:the|their|his|her) (?:album|record|song|track))\b/,/\b(prodotto da|ha prodotto|coprodotto)\b/]},
+  {type:'Partecipazione a un album',p:[/\b(appears on|played on|performed on|contributed to|recorded for|track featuring)\b/,/\b(suona in|ha suonato in|partecipa all'album|presente nell'album)\b/]},
+  {type:'Etichetta discografica',p:[/\b(record label|signed to|released on|labelled by|recording contract)\b/,/\b(etichetta discografica|sotto contratto con|pubblicato da)\b/]}
+];
+
+function classifyEvidence(sentence,sectionTitle,opts={}){
+  const secRaw=sectionTitle.trim();
+  const sec=sectionTitle.toLowerCase();
+
+  if(/^see also$/i.test(secRaw)){
+    const sa=classifySeeAlso(sentence);
+    if(sa.type==='Progetto parallelo'||sa.type==='Carriera solista'){
+      const mr=classifyMemberRelation(sentence,opts.targetDisplay,opts.membriNoti);
+      if(mr)return mr;
+    }
+    return sa;
+  }
+  const direct=directSection(secRaw,opts);
+  if(direct)return direct;
+
+  if(APERTURA.test(sentence)&&!COLLAB_FORTE.test(sentence))
+    return {type:'Non classificata',confidence:'bassa',score:10,reason:'Concerto di apertura, non una collaborazione.'};
+
+  const s=sentence.toLowerCase();
+  const isGroup=!!opts.isGroup,sub=(opts.subsection||'').toLowerCase(),line=(opts.lineText||'').toLowerCase();
+  const isCollabHeading=/recurring collaborators?|collaborators?|guest musicians?|additional musicians?|session musicians?|collaboratori|ospiti/i.test(sub);
+  const isMemberHeading=/current members?|former members?|past members?|founding members?|original members?|line-?up|membri|formazione/i.test(sub);
+
+  if(/^(members?|personnel|current members|former members|line-?up|membri|formazione)$/i.test(secRaw)){
+    if(/\b(influenc|inspired by|compared to|reminiscent of|paragonat|ispirat)\b/i.test(s))return {type:'Non classificata',confidence:'bassa',score:15,reason:'Sezione membri ma frase di influenza/confronto.'};
+    if(isCollabHeading||/\b(collaborator|guest|session musician|additional musician)\b/i.test(line))return {type:'Collaboratore',confidence:'alta',score:84,reason:'La sottosezione o la riga indica un collaboratore.'};
+    if(isMemberHeading)return {type:'Membro di un gruppo',confidence:'alta',score:90,reason:'Sottosezione esplicita dei membri.'};
+    if(/^members?$/i.test(secRaw)&&!sub)return {type:'Membro di un gruppo',confidence:'media',score:72,reason:'Sezione Members senza sottosezione.'};
+  }
+  if(isGroup&&/^(introduzione|introduction)$/i.test(secRaw)&&/\b(consists?|consisted|members?\s+(are|include)|line-?up\s+(is|includes)|comprises?)\b/i.test(s))
+    return {type:'Membro di un gruppo',confidence:'alta',score:86,reason:'Intro di gruppo con verbo di composizione.'};
+  if(/\b(is|are|was|were|has been|described as|classified as|categorized as|considered|known as)\b.{0,90}\b(genre|trip-hop|alternative rock|electronic music|post-rock|jazz|fusion|bebop|hard bop|free jazz|krautrock|progressive rock|art rock|electronica|experimental rock|art pop)\b/.test(s)||/\b(genre|genere musicale)\b.{0,70}\b(of|di)\b/.test(s))
+    return {type:'Genere musicale',confidence:'media',score:45,reason:'Attribuzione esplicita di genere.'};
+
+  const mr=classifyMemberRelation(sentence,opts.targetDisplay,opts.membriNoti);
+  if(mr)return mr;
+
+  const liveCue=/\b(onstage|on stage|guest appearance|appeared at|at the .{0,40}festival|live at|concert|tour)\b/i.test(s)&&/\bjoined\b/i.test(s);
+
+  const cands=[];
+  for(const t of PATTERNS)if(t.p.some(re=>re.test(s)))cands.push(t.type);
+
+  const secStyle=/style|influenc|stile/i.test(sec);
+  const secCollab=/collabor|career|history|biography|carriera|storia|biografia|later work|recent|present/i.test(sec+' '+(opts.parentSection||'').toLowerCase());
+  const secDiscog=/discograph|discografia/i.test(sec);
+  const secMembers=/member|personnel|formation|membri|formazione/i.test(sec);
+  const secSide=/side project|solo project|parallel project|related project|other project/i.test(sec);
+
+  if(cands.length===1){
+    const type=cands[0];let strong=false;
+    if(type==='Membro di un gruppo'&&secMembers)strong=true;
+    if(type==='Membro di un gruppo'&&!secMembers&&secCollab)return {type:'Collaboratore',confidence:'media',score:72,reason:'"Membro di" in sezione biografica (jazz).'};
+    if(type==='Collaboratore'&&(secCollab||secSide))strong=true;
+    if(type==='Progetto parallelo'&&(secCollab||secSide))strong=true;
+    if(type==='Carriera solista'&&(secCollab||secSide))strong=true;
+    if(type==='Produzione musicale'&&(secCollab||secDiscog))strong=true;
+    if(type==='Partecipazione a un album'&&(secCollab||secDiscog))strong=true;
+    if(type==='Influenza musicale'&&secStyle)strong=true;
+    if(type==='Riferimento stilistico'&&secStyle)strong=true;
+    if(type==='Etichetta discografica'&&(secCollab||secDiscog))strong=true;
+    if(!strong)return {type:'Non classificata',confidence:'bassa',score:35,reason:`Indizio "${type}" ma sezione non coerente.`};
+    if(liveCue)return {type,confidence:'media',score:60,reason:'Pattern esplicito ma frase di ospitata dal vivo.'};
+    return {type,confidence:'alta',score:86,reason:'Pattern esplicito e sezione coerente.'};
+  }
+  if(cands.length>1){
+    if(cands.includes('Progetto parallelo')&&cands.includes('Collaboratore'))return {type:'Progetto parallelo',confidence:'media',score:74,reason:'Side project implicito.'};
+    if(cands.includes('Membro di un gruppo')&&cands.includes('Collaboratore')&&secCollab&&!secMembers)return {type:'Collaboratore',confidence:'media',score:74,reason:'Jazz: membro in contesto biografico.'};
+    return {type:'Non classificata',confidence:'bassa',score:25,reason:`Indizi multipli: ${cands.join(', ')}.`};
+  }
+  if(secMembers&&/^[A-ZÀ-Ý][\w\s.'\-–]{1,60}$/.test(sentence.trim()))return {type:'Membro di un gruppo',confidence:'media',score:70,reason:'Sezione membri, frase del solo nome.'};
+  return {type:'Non classificata',confidence:'bassa',score:10,reason:'Mancano indizi testuali.'};
+}
+
+const LUOGO_O_SOCIETA=/^[^.!?]{0,160}?\b(?:is|was|è|era)\s+(?:a|an|the|un|una|il|la)\s+(?:(?!\b(?:band|musician|singer|songwriter|composer|duo|trio|group|gruppo|cantante|musicista)\b)[^.!?]){0,80}?\b(?:music venue|concert venue|live venue|venue|nightclub|night club|concert hall|record label|company|locale|sala da concerto|casa discografica|società)\b/i;
+const ENTITY_SIGNALS=[
+  [/\b(film|documentary|documentario|movie)\b/,'Opera cinematografica'],
+  [/\b(tour|concert tour|tournée)\b/,'Evento / tour'],
+  [/\b(list of (?:awards|albums|songs|recordings|nominations)|awards and nominations)\b/,'Lista / premi'],
+  [/\b(title|honorary|nickname|titolo|soprannome)\b/,'Titolo'],
+  [/\b(city|town|village|city in|città|comune|municipality)\b/,'Luogo'],
+  [/\b(album|soundtrack|ep|studio album|live album|mixtape|single)\b/,'Opera musicale'],
+  [/\b(record label|records|etichetta discografica|music company)\b/,'Etichetta discografica'],
+  [/\b(music genre|genere musicale)\b/,'Genere musicale'],
+  [/\b(singer|musician|composer|rapper|songwriter|producer|bandleader|conductor|saxophonist|trumpeter|trombonist|guitarist|pianist|bassist|drummer|violinist|cellist|flautist|clarinetist|organist|keyboardist|cantante|musicista|compositore|chitarrista|pianista|batterista|bassista|saxofonista|trombettista|violinista|direttore)\b/,'Persona / artista'],
+  [/\b(band|musical group|duo|trio|quartet|orchestra|music group|gruppo musicale|band musicale|complesso)\b/,'Gruppo musicale']
+];
+
+function entityType(intro,title){
+  const tl=(title||'').toLowerCase(),il=(intro||'').toLowerCase();
+  if(/\b(may refer to|can refer to|may stand for|può riferirsi a)\b/.test(il.slice(0,500)))return 'Disambiguazione';
+  if(BAD_ENTITY_INTRO.test(intro.trim().slice(0,300)))return 'Opera musicale';
+  if(/\b(stage collapse|disaster|incident|controversy|festival)$/.test(tl)||/^\s*(?:on|il) (?:\d{1,2} \p{L}+|\p{Lu}\p{L}+ \d{1,2})/iu.test(intro))return 'Evento';
+  if(LUOGO_O_SOCIETA.test(intro.trim().slice(0,300)))return 'Luogo o società';
+  const first=intro.trim().slice(0,500).toLowerCase();
+  if(NON_MUSICISTA.test(first)&&!/\b(musician|singer|songwriter|composer|rapper|band)\b/.test(first))return 'Persona non musicista';
+  if(/\bby the\b.{0,40}\b(band|musician|singer|group|artist)\b/.test(first)&&/\b(collection|film|album|DVD|book|compilation|documentary|EP|single|soundtrack)\b/.test(first))return 'Opera musicale';
+  if(/^[^.!?]{1,140}\b(?:is|was)\s+(?:the\s+)?(?:(?:debut|studio|live|compilation|soundtrack|concert|solo|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\s+){0,3}(?:album|ep|single|soundtrack|mixtape)\b/.test(first))return 'Opera musicale';
+  if(/^[^.!?]{1,140}\b(?:is|was)\s+(?:an?\s+)?(?:english|american|british|canadian|japanese|french|german|italian|south african|swedish|norwegian|australian|new zealand)\s+(?:rock |jazz |electronic |indie |hip-hop |folk |pop )?(?:band|musical group|duo|trio|quartet|orchestra)\b/.test(first)||/^[^.!?]{1,140}\b(?:are|were)\s+(?:an?\s+)?(?:english|american|british|canadian|japanese|french|german|italian|south african|swedish|norwegian|australian|new zealand)\s+(?:rock |jazz |electronic |indie |hip-hop |folk |pop )?(?:band|musical group|duo|trio|quartet|orchestra)\b/.test(first))return 'Gruppo musicale';
+  if(/^[^.!?]{1,140}\b(?:is|was)\s+(?:an?\s+)?(?:english|american|british|canadian|japanese|french|german|italian|south african|swedish|norwegian|australian|new zealand)\s+(?:jazz |rock |pop |classical |electronic )?(?:musician|singer|songwriter|composer|producer|rapper|saxophonist|guitarist|pianist|bassist|drummer|trumpeter|bandleader)\b/.test(first))return 'Persona / artista';
+  if(BAD_TITLE.test(tl)||/^(this article|this page) (presents|lists|contains|is a list|provides a discography)/i.test(intro.trim()))return 'Lista / discografia';
+  if(/\b(discography|discographies|list of recordings|list of songs|filmography|tour dates)\b/.test(il.slice(0,260)))return 'Lista / discografia';
+  const fs=(intro.match(/^[^.!?]{1,300}[.!?]/)||[intro.slice(0,300)])[0].toLowerCase();
+  let best=null;
+  for(const [re,t] of ENTITY_SIGNALS){const m=fs.match(re);if(m&&(best===null||m.index<best.i))best={i:m.index,t};}
+  return best?best.t:'Entità non determinata';
+}
+
+function categoryFallback(type,cats){
+  if(type!=='Entità non determinata')return type;
+  const c=(cats||'').toLowerCase();
+  if(/musical groups|rock bands|jazz bands|music groups|musical duos|musical trios|big bands/.test(c))return 'Gruppo musicale';
+  if(/singers|songwriters|musicians|composers|jazz musicians|guitarists|pianists|drummers|bassists|rappers|record producers|saxophonists|trumpeters|trombonists|bandleaders|conductors|violinists|cellists|keyboardists|organists/.test(c))return 'Persona / artista';
+  return type;
+}
+
+async function searchPages(name,lang){
+  const d=await wikiAPI(lang,{action:'query',list:'search',srsearch:name,srlimit:8});
+  return d.query?.search||[];
+}
+async function loadArticle(title,lang){
+  const q=await wikiAPI(lang,{action:'query',prop:'revisions|pageprops|categories',titles:title,redirects:1,rvprop:'content',rvslots:'main',cllimit:'max'});
+  const p=q.query?.pages?.[0];
+  if(!p||p.missing)throw new Error(`Voce "${title}" non disponibile.`);
+  const wt=p.revisions?.[0]?.slots?.main?.content||'';
+  if(!wt)throw new Error('Wikitext vuoto.');
+  const sections=splitSections(wt);
+  const intro=cleanMarkup(sections.find(s=>s.level===0)?.raw.join('\n')||'').slice(0,2400);
+  const disambig=Boolean(p.pageprops?.disambiguation)||/may refer to|can refer to|può riferirsi a/i.test(intro.slice(0,400));
+  const cats=(p.categories||[]).map(c=>c.title.replace(/^Category:/,''));
+  const ct=cats.join(' ').toLowerCase();
+  let type=disambig?'Disambiguazione':entityType(intro,p.title);
+  if(/discograph|album discograph|song lists|lists of songs|recording lists/.test(ct))type='Lista / discografia';
+  type=categoryFallback(type,ct);
+  return {title:p.title,url:`https://${lang}.wikipedia.org/wiki/${encodeURIComponent(p.title.replace(/ /g,'_'))}`,intro,type,isDisambig:disambig,sections,links:sections.filter(isRelevantSection).flatMap(extractLinks),categories:cats};
+}
+
+function isIdentityDisambiguator(d){
+  const s=d.trim().toLowerCase();
+  if(/^(album|song|single|film|ep|soundtrack|disambiguation|record label|city|town|village)$/.test(s))return false;
+  return /(?:band|group|musician|singer|songwriter|composer|artist|rapper|producer|dj|singer-songwriter|record producer|music producer|record executive|multi-instrumentalist|jazz musician|guitarist|pianist|bassist|drummer|trumpeter|saxophonist|violinist|cellist|conductor|bandleader|cantante|musicista|compositore|chitarrista|pianista|batterista|bassista|saxofonista|trombettista|violinista|direttore)/.test(s);
+}
+function identityTitleMatch(title,query){
+  const t=String(title||'').trim(),q=String(query||'').trim();
+  if(norm(t)===norm(q))return true;
+  const m=t.match(/^(.*?)\s*\(([^()]*)\)\s*$/);
+  return !!(m&&norm(m[1])===norm(q)&&isIdentityDisambiguator(m[2]));
+}
+function haOmonimo(target){
+  const m=String(target||'').trim().match(/^(.*?)\s*\(([^()]*)\)$/);
+  return !!(m&&isIdentityDisambiguator(m[2]));
+}
+function nomeArtista(target){
+  const t=String(target||'').trim();
+  const m=t.match(/^(.*?)\s*\(([^()]*)\)$/);
+  const n=m&&isIdentityDisambiguator(m[2])?m[1].trim():t;
+  return n.charAt(0).toUpperCase()+n.slice(1);
+}
+function cleanNameForSearch(display,target){
+  const n=(display||target||'').trim().replace(/\s*\((band|musician|singer|songwriter|group|album|song|record label|composer|guitarist|producer|dj|rapper|bassist|drummer|pianist|singer-songwriter|film|EP|soundtrack|single|documentary film|record producer|multi-instrumentalist|record executive)\)\s*$/i,'');
+  return n.trim()||target||'';
+}
+
+async function verifyAll(relations,lang){
+  const titles=[...new Set(relations.filter(r=>!r.verification||r.verification.status!=='voce trovata').map(r=>r.target))];
+  if(!titles.length)return;
+  const map=new Map();
+  const totalBatches=Math.ceil(titles.length/20);
+  let batch=0;
+  for(let i=0;i<titles.length;i+=20){
+    batch++;
+    setStatus(`Verifico Wikipedia… batch ${batch}/${totalBatches} (${titles.length} titoli)`);
+    try{
+      const q=await wikiAPI(lang,{action:'query',prop:'extracts|pageprops|categories',titles:titles.slice(i,i+20).join('|'),redirects:1,exintro:1,explaintext:1,exsentences:3,exlimit:'max',cllimit:'max'});
+      for(const p of q.query?.pages||[])if(p.title)map.set(p.title.toLowerCase(),p);
+      for(const r of q.query?.redirects||[]){const to=map.get(r.to.toLowerCase());if(to)map.set(r.from.toLowerCase(),to);}
+    }catch(e){errori++;console.warn('verify batch error',e);}
+  }
+  for(const r of relations){
+    if(r.verification&&r.verification.status==='voce trovata')continue;
+    const p=map.get(r.target.toLowerCase());
+    if(!p||p.missing){r.verification={status:'voce non trovata',entityType:'Entità non verificata',url:'',intro:'',qobuz:null};continue;}
+    const intro=p.extract||'';
+    let type=entityType(intro,p.title);
+    const cats=(p.categories||[]).map(c=>c.title.replace(/^Category:/,'')).join(' ').toLowerCase();
+    if(BAD_TITLE.test(p.title)||/discograph|lists of songs|song lists/.test(cats))type='Lista / discografia';
+    type=categoryFallback(type,cats);
+    const disambig=Boolean(p.pageprops?.disambiguation);
+    r.verification={status:disambig?'disambiguazione':'voce trovata',entityType:type,intro:intro.slice(0,900),url:`https://${lang}.wikipedia.org/wiki/${encodeURIComponent(p.title.replace(/ /g,'_'))}`,qobuz:null};
+    if(disambig){r.type='Non classificata';r.confidence='bassa';r.score=0;r.reason='Disambiguazione.';}
+    else if(type==='Lista / discografia'||type==='Persona non musicista'){
+      r.type='Non classificata';r.confidence='bassa';r.score=Math.min(r.score,10);r.reason=`Entità: ${type.toLowerCase()}.`;
+    }
+  }
+  if(!qobuzToken)return;
+  const elig=relations.filter(r=>r.verification?.status==='voce trovata'&&['Persona / artista','Gruppo musicale'].includes(r.verification.entityType));
+  if(!elig.length)return;
+  let done=0;
+  for(let i=0;i<elig.length;i+=5){
+    await Promise.all(elig.slice(i,i+5).map(async r=>{
+      r.verification.qobuz=await verifyQobuzOne(nomeArtista(r.target));
+      done++;
+      setStatus(`Verifico Qobuz… ${done}/${elig.length}`);
+    }));
+  }
+}
+let tokenScaduto=false;
+function segnaTokenScaduto(){
+  tokenScaduto=true;qobuzToken=null;
+}
+async function verifyQobuzOne(nome){
+  try{
+    const nn=normArt(nome);
+    const trova=arts=>arts.find(a=>normArt(a.name)===nn)||arts.find(a=>norm(a.name)&&norm(a.name)===norm(nome));
+    let arts=[],artist=null;
+    for(const [q,lim] of [[nome,10],[nome,50],[nome+'>',10]]){
+      const s=await qobuzAPI('catalog/search?query='+encodeURIComponent(q)+'&limit='+lim+'&type=artists');
+      if(s.code===401)throw new Error('HTTP 401');
+      arts=s.artists?.items||[];
+      artist=trova(arts);
+      if(artist)break;
+    }
+    if(!artist)return {status:'non trovato',reason:arts.length?`${arts.length} artisti ma nessun match`:'nessun artista in Qobuz',artistId:null,trackCount:0,name:''};
+    const d=await qobuzAPI('artist/get?artist_id='+artist.id+'&extra=tracks&limit=50');
+    if(d.code===401)throw new Error('HTTP 401');
+    const tracks=d.tracks?.items||[];
+    if(!tracks.length)return {status:'senza brani',reason:`"${artist.name}" senza brani`,artistId:artist.id,trackCount:0,name:artist.name};
+    return {status:'trovato',reason:`"${artist.name}" (${tracks.length} brani)`,artistId:artist.id,trackCount:tracks.length,name:artist.name};
+  }catch(e){
+    errori++;
+    if(e.message==='HTTP 401')segnaTokenScaduto();
+    return {status:'errore',reason:e.message==='HTTP 401'?'token Qobuz scaduto':e.message||'errore di rete',artistId:null,trackCount:0,name:''};
+  }
+}
+
+function isPoolEligible(r,minConf){
+  if(!ACTIVE_POOL_TYPES.has(r.type))return false;
+  if(!r.verification||r.verification.status!=='voce trovata')return false;
+  const et=r.verification.entityType;
+  if(et!=='Persona / artista'&&et!=='Gruppo musicale')return false;
+  const q=r.verification.qobuz;
+  if(q&&q.status!=='trovato')return false;
+  if(r.direzione&&!ACTIVE_DIRS.has(r.direzione))return false;
+  if(minConf==='alta')return r.confidence==='alta';
+  if(minConf==='media')return r.confidence==='alta'||(r.confidence==='media'&&POOL_TYPES_MEDIA.has(r.type));
+  return true;
+}
+
+function collectMembri(sections){
+  const nomi=[];
+  for(const sec of sections){
+    if(/^(band members?|members?|current members?|former members?|line-?up|membri|formazione)$/i.test(sec.title.trim())){
+      for(const l of extractLinks(sec)){
+        const n=(l.display||l.target||'').trim();
+        if(!n||n.length<2)continue;
+        if(NON_MEMBRI.test(n))continue;
+        if(!nomi.includes(n))nomi.push(n);
+        const cognome=n.split(/\s+/).pop();
+        if(cognome&&cognome.length>2&&!NON_MEMBRI.test(cognome)&&!nomi.includes(cognome))nomi.push(cognome);
+      }
+    }
+  }
+  return nomi;
+}
+
+function findIntornoPos(s,intornoName){
+  const iname=intornoName.toLowerCase();
+  let iPos=s.indexOf(iname);
+  if(iPos>=0)return iPos;
+  const parts=iname.split(/\s+/);
+  if(parts.length>=2){
+    const cognome=parts[parts.length-1];
+    if(cognome.length>2)return s.indexOf(cognome);
+  }
+  return -1;
+}
+
+function computeDirection(sentence,targetDisplay,intornoName,membriNoti=[]){
+  if(!sentence||!targetDisplay)return 'indeterminata';
+  const s=sentence.toLowerCase();
+  const td=targetDisplay.toLowerCase();
+  const tPos=s.indexOf(td);
+  if(tPos<0)return 'indeterminata';
+  const iPos=findIntornoPos(s,intornoName);
+  const poss=new RegExp(`\\b${escapeRe(td)}\\s*(?:'s|’s)\\s+(?:track|album|song|single|record|ep|mixtape|soundtrack)`,'i');
+  if(poss.test(s))return 'target→intorno';
+  const verbs=/\b(formed|joined|collaborated|worked with|recorded|played|appeared|released|produced|featured|contributed|toured|performed|cited|influenced|inspired|co-founded|started|launched|guested|duet|appeared on|supported|supporting|touring with|opened for)\b/gi;
+  const vm=verbs.exec(s);
+  const vPos=vm?vm.index:-1;
+  if(iPos>=0){
+    if(vPos>=0){
+      if(tPos<vPos&&iPos>vPos)return 'target→intorno';
+      if(iPos<vPos&&tPos>vPos)return 'intorno→target';
+      if(Math.abs(tPos-vPos)<Math.abs(iPos-vPos)&&tPos<vPos)return 'target→intorno';
+    }
+    return 'intorno→target';
+  }
+  for(const m of membriNoti){
+    if(m&&s.includes(m.toLowerCase()))return 'intorno→target';
+  }
+  return 'indeterminata';
+}
+
+function isPassThrough(link,section,intornoName,membriNoti=[]){
+  const sent=link.sentence||'';
+  const targetDisplay=link.display||link.target;
+  const s=sent.toLowerCase();
+  const td=targetDisplay.toLowerCase();
+  const memberOf=new RegExp(`\\b(?:with|including|featuring)\\s+${escapeRe(td)}\\s+(?:bassist|guitarist|drummer|member|singer|keyboardist|pianist|rapper|producer|vocalist)\\b`,'i');
+  if(memberOf.test(sent))return true;
+  const passRe=new RegExp(`\\b(?:with|including|featuring|alongside|along with|besides)\\s+[^.!?]{0,80}\\b${escapeRe(td)}\\b`,'i');
+  if(passRe.test(sent)){
+    if(findIntornoPos(s,intornoName)<0)return true;
+  }
+  const iPos=findIntornoPos(s,intornoName);
+  const hasMember=membriNoti.some(m=>m&&s.includes(m.toLowerCase()));
+  if(iPos<0&&!hasMember){
+    const secDirect=SECTION_DIRECT.some(sd=>sd.re.test(section.trim()));
+    if(!secDirect)return true;
+  }
+  const tPos=s.indexOf(td);
+  if(tPos>=0&&iPos>=0&&Math.abs(tPos-iPos)>160)return true;
+  const around=sent.slice(Math.max(0,tPos-40),tPos);
+  if((around.match(/\(/g)||[]).length>(around.match(/\)/g)||[]).length)return true;
+  return false;
+}
+
+const RUOLO="(?:[Tt]rumpeters?|[Pp]ianists?|[Bb]assists?|[Dd]rummers?|[Ss]axophonists?|[Tt]rombonists?|[Gg]uitarists?|[Oo]rganists?|[Vv]ocalists?|[Hh]arpists?|[Ff]lautists?|[Pp]ercussionists?|[Cc]larinetists?|[Vv]iolinists?|[Kk]eyboardists?|[Cc]ellists?|other musicians \\((?:including)?)";
+const NOME="\\p{Lu}[\\p{L}.'’-]*(?: (?:\"[^\"]*\"|\\p{Lu}[\\p{L}.'’-]*)){0,3}";
+const APERTURA=/\b(opening act|opened (?:the show )?for|supported|supporting)\b/i;
+const COLLAB_FORTE=/\b(collaborat\w*|recorded with|featur\w+|duet\w*)\b/i;
+function indizioMusicista(display,sentence){
+  if(!display||!sentence)return false;
+  if(/\b(influenc\w*|inspir\w+|tribute|compared|reminiscent|admir\w+|listen\w+)\b/i.test(sentence)||APERTURA.test(sentence))return false;
+  const n=escapeRe(display);
+  const elenco=new RegExp(`(?<!\\p{L})${RUOLO}\\s*(?:${NOME}(?:, and |, | and ))*${n}(?!\\p{L})`,'u');
+  const cambio=new RegExp(`(?<!\\p{L})${n} (?:joined the (?:group|band|quartet|quintet|sextet|trio|ensemble)|replaced\\b)|\\breplaced by ${n}(?!\\p{L})`,'u');
+  return elenco.test(sentence)||cambio.test(sentence);
+}
+function soloPresentazione(display,sentence){
+  if(!display||!sentence)return false;
+  return new RegExp(`(?<!\\p{L})(?!The )\\p{Lu}[\\p{L}'’-]+ \\p{Lu}[\\p{L}'’-]* of (?:the )?${escapeRe(display)}(?!\\p{L})`,'u').test(sentence);
+}
+
+async function processIntorno(nome,lang,tipo='intorno'){
+  const t0=performance.now();
+  const hits=await searchPages(nome,lang);
+  if(!hits.length)throw new Error(`Wikipedia non restituisce risultati per "${nome}".`);
+  const identity=hits.filter(h=>identityTitleMatch(h.title,nome));
+  const diagnostics=hits.slice(0,12).map(h=>({title:h.title,snippet:cleanMarkup(h.snippet||''),reason:'Titolo non corrispondente.'}));
+  if(!identity.length){
+    const e=new Error(`Nessuna voce con titolo corrispondente a "${nome}".`);
+    e.candidates=diagnostics;e.intorno=nome;throw e;
+  }
+  const valid=[],rejected=[];
+  for(const hit of identity.slice(0,5)){
+    try{
+      const c=await loadArticle(hit.title,lang);
+      if(c.isDisambig||c.type==='Disambiguazione'){rejected.push({title:hit.title,type:'Disambiguazione',intro:c.intro.slice(0,280),url:c.url});continue;}
+      if(!['Gruppo musicale','Persona / artista'].includes(c.type)){rejected.push({title:hit.title,type:c.type,intro:c.intro.slice(0,280),url:c.url});continue;}
+      if(!identityTitleMatch(c.title,nome)){rejected.push({title:c.title,type:c.type,intro:c.intro.slice(0,280),url:c.url});continue;}
+      valid.push({hit,c});
+    }catch(err){rejected.push({title:hit.title,type:'Errore di lettura',intro:err.message,url:''});}
+  }
+  if(valid.length!==1){
+    const known=new Set(rejected.map(x=>x.title.toLowerCase()));
+    const cands=[...rejected,...valid.map(v=>({title:v.c.title,type:v.c.type,intro:v.c.intro.slice(0,280),url:v.c.url})),...diagnostics.filter(x=>!known.has(x.title.toLowerCase()))];
+    const e=new Error(valid.length>1?`Trovate più voci possibili per "${nome}".`:`La voce esatta per "${nome}" non descrive chiaramente una persona o un gruppo.`);
+    e.candidates=cands.length?cands:diagnostics;e.intorno=nome;throw e;
+  }
+  const {hit:chosen,c:art}=valid[0];
+  const membriNoti=collectMembri(art.sections);
+  const relations=art.links.map(link=>{
+    const cls=classifyEvidence(link.sentence,link.section,{
+      isGroup:art.type==='Gruppo musicale',
+      subsection:link.subsection,
+      parentSection:link.parentSection,
+      lineText:link.lineText,
+      sourcePageType:art.type,
+      targetDisplay:link.display||link.target,
+      membriNoti
+    });
+    const direzione=computeDirection(link.sentence,link.display||link.target,nome,membriNoti);
+    const passThrough=isPassThrough(link,link.section,nome,membriNoti);
+    return {...link,...cls,direzione,passThrough,url:`https://${lang}.wikipedia.org/wiki/${encodeURIComponent(link.target.replace(/ /g,'_'))}`,verification:null};
+  }).filter(r=>{
+    if(r.passThrough&&r.type!=='Non classificata'){
+      r.type='Non classificata';r.confidence='bassa';r.score=Math.min(r.score,10);r.reason='Link di passaggio.';
+    }
+    const targetDisplay=(r.display||r.target||'').trim();
+    const inBiografia=/biograph|career|biografia|carriera/i.test(`${r.section} ${r.parentSection}`);
+    if(art.type==='Persona / artista'&&inBiografia&&r.type==='Non classificata'&&indizioMusicista(targetDisplay,r.sentence)){
+      r.type='Collaboratore';r.confidence='media';r.score=70;r.reason='Musicista citato nella biografia (strumento o cambio di formazione).';
+      r.direzione='intorno→target';r.passThrough=false;
+    }
+    if(r.type!=='Non classificata'&&soloPresentazione(targetDisplay,r.sentence)){
+      r.type='Non classificata';r.confidence='bassa';r.score=10;r.reason='Citato solo per presentare una persona.';
+    }
+    const inMembri=targetDisplay&&membriNoti.some(m=>m&&norm(m)===norm(targetDisplay));
+    if(inMembri&&(r.type==='Membro di un gruppo'||r.type==='Progetto parallelo'||r.type==='Progetto di un membro')){
+      r.type='Non classificata';r.confidence='bassa';r.score=Math.min(r.score,10);r.reason='Membro noto dell\'intorno: ridondante.';
+    }
+    return true;
+  });
+
+  if(tipo==='membro'){
+    const hasSoloCareer=relations.some(r=>r.type==='Carriera solista');
+    if(hasSoloCareer){
+      relations.push({
+        target:nome,display:nome,
+        sentence:`${nome} ha una carriera solista documentata nella sua pagina.`,
+        section:'Carriera solista',parentSection:'',subsection:'',lineText:'',sourceSpan:'',
+        type:'Carriera solista',confidence:'alta',score:85,
+        reason:'Membro con carriera solista documentata.',
+        direzione:'intorno→target',passThrough:false,url:art.url,_self:true,
+        verification:{status:'voce trovata',entityType:art.type,url:art.url,intro:art.intro.slice(0,900),qobuz:null}
+      });
+    }
+  }
+
+  const ms=Math.round(performance.now()-t0);
+  return {intorno:nome,tipo,page:art,relations,membriNoti,autoExact:norm(chosen.title)===norm(nome),tried:rejected.map(x=>`${x.title} (${x.type})`),chosenTitle:chosen.title,timing:ms};
+}
+
+
+/* ---- parte nuova: memoria, tempo massimo, raccolta dei nomi ---- */
+const CHIAVE='vfc_wiki_v1',DURATA=21*24*3600*1000,ATTESA=30000;
+function leggiMemoria(){
+  let m={};
+  try{m=JSON.parse(localStorage.getItem(CHIAVE)||'{}')||{};}catch(e){}
+  Object.keys(m).forEach(k=>{if(!m[k]||Date.now()-m[k].t>DURATA)delete m[k];});
+  return m;
+}
+function salvaMemoria(m){try{localStorage.setItem(CHIAVE,JSON.stringify(m));}catch(e){}}
+
+// Legge una pagina (intorno o membro), verifica le relazioni utili, restituisce i candidati
+async function leggiPagina(nome,tipo){
+  const prima=errori;
+  let a;
+  try{a=await processIntorno(nome,'en',tipo);}
+  catch(e){
+    const rete=e.candidates?e.candidates.some(c=>c.type==='Errore di lettura'):!e.message.startsWith('Wikipedia non restituisce');
+    return {membri:[],cand:[],motivo:e.message,daSalvare:!rete};
+  }
+  const utili=a.relations.filter(r=>ACTIVE_POOL_TYPES.has(r.type)&&(!r.direzione||ACTIVE_DIRS.has(r.direzione)));
+  await verifyAll(utili.filter(r=>!r.verification),'en');
+  for(const r of utili.filter(x=>x._self)){
+    if(qobuzToken)r.verification.qobuz=await verifyQobuzOne(nomeArtista(r.target));
+  }
+  for(const r of utili){
+    const et=r.verification&&r.verification.entityType;
+    if(r.type==='Carriera solista'&&(et==='Gruppo musicale'||et==='Opera musicale')){r.type='Progetto di un membro';r.confidence='alta';r.score=88;}
+  }
+  const cand=utili.filter(r=>isPoolEligible(r,'media')&&r.verification.qobuz&&r.verification.qobuz.status==='trovato').map(r=>({
+    nome:nomeArtista(r.target),qNome:r.verification.qobuz.name,artistId:r.verification.qobuz.artistId,
+    tipo:r.type,score:r.score,self:!!r._self,omonimo:haOmonimo(r.target),da:nome
+  }));
+  return {membri:a.membriNoti,cand,motivo:'',daSalvare:errori===prima&&!tokenScaduto};
+}
+
+// Qobuz scrive il nome con un segno in più (es. "Beak>"): l'omonimo è riconoscibile
+function segnoProprio(c){
+  const segno=/[^\p{L}\p{N}\s.,'’&()\-]/u;
+  return segno.test(c.qNome||'')&&!segno.test(c.nome);
+}
+
+function raccogli(intorni,pagine){
+  const giaNoti=new Set();
+  intorni.forEach(i=>{giaNoti.add(norm(i));const p=pagine.get(norm(i));if(p)p.membri.forEach(m=>giaNoti.add(norm(m)));});
+  const nomiIntorni=new Set(intorni.map(norm));
+  const out=new Map(),omonimi=new Set();
+  pagine.forEach(p=>p.cand.forEach(c=>{
+    const k=norm(c.nome)||normArt(c.nome);
+    if(nomiIntorni.has(k))return;
+    if(!c.self&&(c.tipo==='Collaboratore'||c.tipo==='Progetto parallelo')&&giaNoti.has(k))return;
+    if(c.omonimo&&!segnoProprio(c)){omonimi.add(c.nome);return;}
+    const prec=out.get(k);
+    if(!prec||c.score>prec.score)out.set(k,{...c,radice:p.radice});
+  }));
+  return {nomi:[...out.values()],omonimi:[...omonimi]};
+}
+
+async function cerca(intorni,token,avanza){
+  const inizio=Date.now();
+  qobuzToken=token;tokenScaduto=false;
+  const memoria=leggiMemoria(),pagine=new Map();
+  let fermo=false,daMemoria=0,lette=0;
+  const falliti=[];
+  async function pagina(nome,tipo,radice){
+    const k=norm(nome);
+    if(fermo||tokenScaduto||pagine.has(k))return;
+    const chiave=tipo+':'+k;
+    let p=memoria[chiave];
+    if(p)daMemoria++;
+    else{
+      if(avanza)avanza('Wikipedia: leggo '+nome+'…');
+      p=await leggiPagina(nome,tipo);
+      if(p.daSalvare){memoria[chiave]={t:Date.now(),membri:p.membri,cand:p.cand,motivo:p.motivo};salvaMemoria(memoria);}
+      lette++;
+    }
+    if(fermo)return;
+    pagine.set(k,{...p,radice});
+    if(tipo==='intorno'&&p.motivo)falliti.push(nome+': '+p.motivo);
+  }
+  async function lavoro(){
+    for(const i of intorni)await pagina(i,'intorno',i);
+    // poi i membri, uno per intorno a turno, così ogni intorno ha la sua parte
+    const code=intorni.map(i=>{const p=pagine.get(norm(i));return {i,m:p?p.membri.filter(m=>m.split(/\s+/).length>=2&&!NON_MEMBRI.test(m)):[]};});
+    for(let giro=0;code.some(c=>giro<c.m.length);giro++){
+      for(const c of code)if(giro<c.m.length)await pagina(c.m[giro],'membro',c.i);
+    }
+  }
+  let timer;
+  const scaduto=await Promise.race([
+    lavoro().then(()=>false).catch(e=>{console.warn('PoolWiki',e);falliti.push('errore: '+e.message);return false;}),
+    new Promise(res=>{timer=setTimeout(()=>res(true),ATTESA);})
+  ]);
+  clearTimeout(timer);
+  fermo=true;
+  const r=raccogli(intorni,pagine);
+  return {nomi:r.nomi,omonimi:r.omonimi,falliti,tempoScaduto:scaduto,tokenScaduto,secondi:Math.round((Date.now()-inizio)/1000),lette,daMemoria};
+}
+return {cerca};
+})();
+</script>
+<script>
+/* ====================== v19 — NOMI DA WIKIPEDIA (visibile; per nasconderlo: false) ====================== */
+const WIKI_VISIBILE=true;
+const WIKI_POSTI=10;
+let WIKI_ULTIMO='';
+
+function provWiki(c){
+  const via=c.da!==c.radice?' ('+c.radice+')':'';
+  if(c.self)return 'carriera solista, membro di '+c.radice;
+  if(c.tipo==='Collaboratore')return 'collaboratore di '+c.da+via;
+  if(c.tipo==='Progetto parallelo')return 'progetto parallelo di '+c.da+via;
+  if(c.tipo==='Carriera solista')return 'carriera solista, da '+c.da+via;
+  return c.da===c.radice?'progetto di un membro di '+c.radice:'progetto di '+c.da+via;
+}
+
+// Toglie intorni, banditi e recenti. Punteggi alti prima, almeno un nome per intorno.
+function scegliNomiWiki(nomi,intorni){
+  const esclusi=new Set([...intorni.map(normalizeArtistName),...getRecentArtistNames().slice(0,20)]);
+  const ok=nomi.filter(c=>!isBlacklisted(c.nome)&&!isBlacklisted(c.qNome)&&!esclusi.has(normalizeArtistName(c.nome))&&!esclusi.has(normalizeArtistName(c.qNome)))
+    .map(c=>({c,r:Math.random()})).sort((a,b)=>(b.c.score-a.c.score)||(a.r-b.r)).map(o=>o.c);
+  const scelti=[];
+  intorni.forEach(i=>{const c=ok.find(x=>x.radice===i&&!scelti.includes(x));if(c&&scelti.length<WIKI_POSTI)scelti.push(c);});
+  ok.forEach(c=>{if(scelti.length<WIKI_POSTI&&!scelti.includes(c))scelti.push(c);});
+  return scelti;
+}
+
+function wikiStato(t){
+  const el=document.getElementById('wikiStato');if(el)el.textContent=t;
+}
+
+function mostraWiki(r,scelti){
+  const el=document.getElementById('wikiLista');if(!el)return;
+  el.textContent='';
+  const righe=[];
+  scelti.forEach(c=>righe.push(c.qNome+' · '+provWiki(c)));
+  if(r.omonimi.length)righe.push('Omonimi scartati: '+r.omonimi.join(', '));
+  r.falliti.forEach(f=>righe.push('Intorno non letto — '+f));
+  righe.forEach(t=>{const d=document.createElement('div');d.textContent=t;d.style.padding='3px 0';el.appendChild(d);});
+  const testa=r.nomi.length+' nomi trovati, '+scelti.length+' scelti · '+r.secondi+' s · pagine: '+r.lette+' lette, '+r.daMemoria+' dalla memoria'+(r.tempoScaduto?' · fermato a 30 s':'');
+  wikiStato(testa);
+  WIKI_ULTIMO=['VFC v19 — Wikipedia',testa,...righe,'Tutti i nomi: '+r.nomi.map(c=>c.qNome+' ['+c.radice+']').join(', ')].join('\n');
+}
+
+async function cercaNomiWiki(intorni){
+  wikiStato('Cerco su Wikipedia…');
+  const r=await window.PoolWiki.cerca(intorni,S.token,t=>{wikiStato(t);const g=document.getElementById('genTxt');const b=document.getElementById('genBtn');if(g&&b&&b.classList.contains('loading'))g.textContent=t;});
+  if(r.tokenScaduto){tokenScaduto();return null;}
+  const scelti=scegliNomiWiki(r.nomi,intorni);
+  mostraWiki(r,scelti);
+  return {r,scelti};
+}
+
+async function provaWiki(){
+  const intorni=S.artisti.filter(a=>a.trim());
+  if(!intorni.length){toast('Inserisci almeno un intorno');return;}
+  const btn=document.getElementById('wikiBtn');btn.disabled=true;
+  try{await cercaNomiWiki(intorni);}
+  catch(e){console.warn(e);wikiStato('Errore: '+e.message);}
+  btn.disabled=false;
+}
+
+function copiaWiki(){
+  if(!WIKI_ULTIMO){toast('Prima cerca i nomi');return;}
+  navigator.clipboard.writeText(WIKI_ULTIMO).then(()=>toast('Copiato'));
+}
+
+(function creaRiquadroWiki(){
+  if(!WIKI_VISIBILE)return;
+  const gen=document.querySelector('.gen-wrap');if(!gen)return;
+  const box=document.createElement('div');box.className='section';
+  const titolo=document.createElement('div');titolo.className='label';titolo.textContent='Nomi da Wikipedia';
+  const stato=document.createElement('div');stato.id='wikiStato';stato.style.cssText='font-size:13px;color:var(--text2);margin:8px 0';stato.textContent='Partono con «Genera rilievo».';
+  const lista=document.createElement('div');lista.id='wikiLista';lista.style.cssText='font-size:12px;color:var(--text3);line-height:1.5';
+  const riga=document.createElement('div');riga.style.cssText='display:flex;gap:10px;margin-top:10px';
+  [['wikiBtn','Cerca i nomi',provaWiki],['wikiCopia','Copia',copiaWiki]].forEach(([id,testo,fn])=>{
+    const b=document.createElement('button');b.id=id;b.type='button';b.className='pill-btn';b.textContent=testo;b.addEventListener('click',fn);riga.appendChild(b);
+  });
+  box.append(titolo,stato,lista,riga);
+  gen.parentNode.insertBefore(box,gen);
+})();
+</script>
 </body></html>
