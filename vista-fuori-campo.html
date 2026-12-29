@@ -405,7 +405,7 @@ textarea.input{resize:none;line-height:1.65;padding-top:10px}
     <div class="page-head-row">
       <div>
         <div class="page-title">Rilievo <em id="nextNumTitle">01</em></div>
-        <div class="page-app">Vista fuori campo · v19</div>
+        <div class="page-app">Vista fuori campo · v20</div>
       </div>
       <button class="pill-btn" onclick="overrideNum()">modifica</button>
     </div>
@@ -620,6 +620,7 @@ textarea.input{resize:none;line-height:1.65;padding-top:10px}
       </div>
       <div class="uso-sub" id="usoSub"></div>
       <div class="uso-det" id="usoDet" style="display:none"></div>
+      <button type="button" class="pill-btn" style="margin-top:10px" onclick="event.stopPropagation();copiaDiagnostica()">Copia tutto</button>
     </div>
     <div class="result-actions">
       <button class="btn filled" id="saveBtn" onclick="saveToQobuz()">
@@ -1007,45 +1008,6 @@ function classificaTraccia(t,nomeArtista,aid){
 }
 
 // Biografia Qobuz: prima artist/page, poi artist/get senza extra. Restituisce anche cosa ha risposto Qobuz, per la diagnostica.
-// Seconda fonte: Wikipedia (inglese, poi italiano). Serve solo se Qobuz non dà la biografia.
-// La prima frase di una pagina dice cos'è: "è una band", "è un cantautore", "è un comune". Qui la leggo.
-function tipoWiki(intro){
-  const t=(intro||'').slice(0,300);
-  const mus=/\b(band|group|duo|trio|quartet|ensemble|collective|gruppo|complesso|formazione|singer-songwriter|singer|songwriter|vocalist|rapper|musician|composer|producer|disc jockey|DJ|guitarist|pianist|cantautore|cantautrice|cantante|musicista|compositore|chitarrista|pianista)\b/i.exec(t);
-  if(!mus)return '';
-  const no=/\b(album|song|single|film|novel|village|town|city|municipality|comune|footballer|calciatore|politician|politico|episode|series|serie)\b/i.exec(t);
-  if(no&&no.index<mus.index)return ''; // "Portishead è una cittadina…" prima di qualsiasi parola di musica
-  return /\b(band|group|duo|trio|quartet|ensemble|collective|gruppo|complesso|formazione)\b/i.test(mus[0])?'gruppo':'solista';
-}
-async function fetchBioWiki(nome){
-  const nn=normalize2(nome),info=[];
-  const titoloOk=t=>{const a=normalize2(t),b=normalize2(t.replace(/\s*\(.*\)/,''));return !!a&&(a.includes(nn)||(!!b&&nn.includes(b)));};
-  for(const lang of ['en','it']){
-    try{
-      const base='https://'+lang+'.wikipedia.org/w/api.php?format=json&origin=*&';
-      const q=await (await fetchWithTimeout(base+'action=query&list=search&srlimit=5&srsearch='+encodeURIComponent(nome+' musician OR band OR singer OR gruppo OR cantante'),{},12000)).json();
-      const hits=((q.query&&q.query.search)||[]).filter(x=>titoloOk(x.title));
-      if(!hits.length){info.push(lang+': pagina non trovata');continue;}
-      // prime frasi di tutti i candidati in una sola chiamata
-      const e1=await (await fetchWithTimeout(base+'action=query&prop=extracts&exintro=1&explaintext=1&exlimit=max&exchars=450&pageids='+hits.map(x=>x.pageid).join('|'),{},12000)).json();
-      const pg=(e1.query&&e1.query.pages)||{};
-      let scelto=null;const scartate=[];
-      for(const h of hits){
-        const intro=((pg[h.pageid]||{}).extract||'').replace(/\s+/g,' ').trim();
-        const tipo=tipoWiki(intro);
-        if(tipo){scelto={h,tipo};break;}
-        scartate.push(h.title);
-      }
-      if(!scelto){info.push(lang+': nessuna pagina di musicista o gruppo ('+scartate.slice(0,3).join(', ')+')');continue;}
-      const e2=await (await fetchWithTimeout(base+'action=query&prop=extracts&explaintext=1&exsectionformat=plain&pageids='+scelto.h.pageid,{},12000)).json();
-      const testo=(((Object.values((e2.query&&e2.query.pages)||{})[0]||{}).extract)||'').replace(/\s+/g,' ').trim();
-      if(!testo){info.push(lang+': testo vuoto');continue;}
-      return {bio:testo.slice(0,4500),info:'via Wikipedia '+lang+': '+scelto.h.title+' ('+scelto.tipo+')'};
-    }catch(e){info.push(lang+': errore di rete');}
-  }
-  return {bio:'',info:info.join(' / ')};
-}
-
 async function fetchBioQobuz(aid,nome){
   const base='https://vfc-proxy.nicola-picogna.workers.dev/?url=https://www.qobuz.com/api.json/0.2/';
   const vie=[['page','artist/page?artist_id='+aid+'&app_id='+S.appId],['get','artist/get?artist_id='+aid+'&app_id='+S.appId]];
@@ -1061,9 +1023,7 @@ async function fetchBioQobuz(aid,nome){
       info.push(nome+': '+(d.code?'codice '+d.code+(d.message?' '+String(d.message).slice(0,40):''):(b===undefined?'senza campo biografia':'biografia vuota')));
     }catch(e){info.push(nome+': errore');}
   }
-  const w=await fetchBioWiki(nome);
-  if(w.bio)return w;
-  return {bio:'',info:info.join(' / ')+' / Wikipedia '+w.info};
+  return {bio:'',info:info.join(' / ')};
 }
 
 async function getArtistContext(artistName,strict,idNoto){
@@ -1352,88 +1312,23 @@ async function buildArtistPool(artVerificati, statusEl){
   ctxResults.forEach((res,i)=>{
     if(res.status==='fulfilled'&&res.value)artistiConCtx.push({nome:artVerificati[i],ctx:res.value});
   });
-  S.wikiProv={};
-  const wikiId={};
-  const artistiEspansiMap={};
-  if(statusEl)statusEl.textContent='Nomi da Wikipedia…';
-  try{
-    const w=await cercaNomiWiki(artVerificati);
-    if(!S.token)return [];
-    if(w){
-      w.scelti.forEach(c=>{
-        artistiEspansiMap[c.qNome]=c.radice;
-        wikiId[c.qNome]=c.artistId;
-        S.wikiProv[normalizeArtistName(c.qNome)]=provWiki(c);
-      });
-      diagVFC(`Pool Wikipedia: ${w.r.nomi.length} nomi, ${w.scelti.length} scelti, ${w.r.secondi} s${w.r.tempoScaduto?' (fermato)':''} · ${artVerificati.map(i=>i+' '+w.r.nomi.filter(c=>c.radice===i).length).join(', ')}${w.r.omonimi.length?' · omonimi scartati: '+w.r.omonimi.join(', '):''}${w.r.falliti.length?' · non letti: '+w.r.falliti.join(' / '):''}`);
-    }
-  }catch(e){console.warn('Wikipedia fallita:',e);diagVFC('Pool Wikipedia FALLITO: '+(e&&e.message||e));}
-  const nWiki=Object.keys(artistiEspansiMap).length;
-  if(statusEl)statusEl.textContent='Lettura biografie…';
-  const angoli=['il lato più oscuro e rarefatto','il lato più ritmico e ipnotico','il lato più melodico e sospeso','il lato più sperimentale e di confine','il lato più intimo e documentaristico','il lato più industriale e teso'];
-  const angolo=angoli[Math.floor(Math.random()*angoli.length)];
-  let bioText='';
-  diagVFC('Biografie lette: '+(artistiConCtx.length?artistiConCtx.map(x=>x.nome+' '+(x.ctx.bio?x.ctx.bio.length+' car. '+x.ctx.bioInfo:'ASSENTE ('+(x.ctx.bioInfo||'?')+')')).join(' · '):'nessun intorno trovato su Qobuz'));
-  if(artistiConCtx.length>0){
-    bioText=artistiConCtx.filter(({ctx})=>ctx.bio).map(({nome,ctx})=>nome+': '+ctx.bio).join('\n\n');
-    if(bioText&&nWiki<5){ // riserva Haiku: solo se Wikipedia dà meno di 5 nomi
-      try{
-        const collabRes=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'Content-Type':'application/json','x-api-key':S.anthropicKey,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},body:JSON.stringify({model:'claude-haiku-4-5-20251001',max_tokens:900,messages:[{role:'user',content:'Da queste biografie musicali, estrai SOLO nomi di artisti che appaiono letteralmente nel testo — non aggiungere nomi che non sono scritti qui. Elenca fino a 12 nomi, distribuiti tra tutti gli artisti. Cerca: collaboratori, side projects, progetti paralleli, membri con carriere soliste. Angolo tematico: '+angolo+'. Escludi: '+artVerificati.join(', ')+'. Rispondi SOLO con JSON: {"artisti":[{"nome":"...","da":"nome_intorno_di_provenienza"},...]} massimo 15.\n\n'+bioText}]})});
-        const collabData=await collabRes.json();registraUso('bio collaboratori','claude-haiku-4-5-20251001',collabData);
-        const collabTxt=collabData.content[0].text;const collabJson=JSON.parse(collabTxt.slice(collabTxt.indexOf('{'),collabTxt.lastIndexOf('}')+1));
-        const scartatiBio=[];
-        (collabJson.artisti||[]).forEach(a=>{
-          if(!a.nome||!a.da||isBlacklisted(a.nome))return;
-          const src=artistiConCtx.find(x=>normalizeArtistName(x.nome)===normalizeArtistName(a.da));
-          const testo=normalize2(src&&src.ctx.bio?src.ctx.bio:bioText);
-          if(!testo.includes(normalize2(a.nome))){scartatiBio.push(a.nome);return;} // il nome deve stare davvero nella biografia
-          if(nWiki&&Object.keys(artistiEspansiMap).length>=WIKI_POSTI)return;
-          if(Object.keys(artistiEspansiMap).some(x=>normalizeArtistName(x)===normalizeArtistName(a.nome)))return;
-          artistiEspansiMap[a.nome]=a.da;
-        });
-        diagVFC('Da biografia: '+(Object.keys(artistiEspansiMap).length?Object.entries(artistiEspansiMap).map(([n,d])=>n+' ← '+d).join(' · '):'nessun nome')+(scartatiBio.length?' · scartati (non nel testo): '+scartatiBio.join(', '):''));
-        console.log('BIO ARTISTI:',Object.keys(artistiEspansiMap).length,Object.keys(artistiEspansiMap));
-      }catch(e){console.warn('Estrazione bio fallita:',e);diagVFC('Estrazione dalle biografie FALLITA: '+(e&&e.message||e));}
-    }
-  }
-  const nBio=Object.keys(artistiEspansiMap).length;
-  const bioNomi=new Set(Object.keys(artistiEspansiMap));
-  const tettoSimili=Math.max(4,10-nBio); // poche bio → i simili riempiono; tante bio → solo 4 simili
-  let nSimili=0;
-  const intorniNorm=new Set(artVerificati.map(normalizeArtistName));
-  Object.keys(artistiEspansiMap).forEach(x=>{if(intorniNorm.has(normalizeArtistName(x)))delete artistiEspansiMap[x];});
-  const similiMischiati=artistiConCtx.map(({nome,ctx})=>({nome,lista:[...ctx.simili].sort(()=>Math.random()-0.5)}));
-  for(let giro=0;giro<2;giro++){ // max 2 simili per intorno
-    similiMischiati.forEach(({nome,lista})=>{
-      if(nSimili>=tettoSimili)return;
-      const s=lista.find(x=>!isBlacklisted(x)&&!artistiEspansiMap[x]&&!intorniNorm.has(normalizeArtistName(x)));
-      if(s){artistiEspansiMap[s]=nome;nSimili++;}
-    });
-  }
-  console.log('Artisti da bio:',nBio,'| simili:',nSimili);
+  diagVFC('Biografie Qobuz: '+(artistiConCtx.length?artistiConCtx.map(x=>x.nome+' '+(x.ctx.bio?x.ctx.bio.length+' car. '+x.ctx.bioInfo:'ASSENTE ('+(x.ctx.bioInfo||'?')+')')).join(' · '):'nessun intorno trovato su Qobuz'));
+  const scelti=await raccogliFonti(artVerificati,artistiConCtx,statusEl);
+  if(!S.token||!scelti)return [];
   if(statusEl)statusEl.textContent='Recupero brani affini…';
-  const artistiEspansi=Object.keys(artistiEspansiMap);
-  const espansiCtxResults=await Promise.allSettled(artistiEspansi.slice(0,14).map(a=>getArtistContext(a,true,wikiId[a])));
-  if(!S.token)return [];
   const poolCompleto=[];
-  espansiCtxResults.forEach((res,i)=>{
-    if(res.status==='fulfilled'&&res.value){
-      const ctx=res.value;
-      const nomeArtista=artistiEspansi[i];
-      const intornoOrigine=artistiEspansiMap[nomeArtista]||'';
-      const isSimile=!bioNomi.has(nomeArtista);
-      const nBrani=isSimile?8:15;
-      const shuffled=[...ctx.topBrani.slice(0,30)].sort(()=>Math.random()-0.5).slice(0,nBrani);
-      shuffled.forEach(b=>poolCompleto.push({...b,artista:ctx.nome||nomeArtista,_fonte:isSimile?'simile':'espanso',_via:intornoOrigine}));
-    }
+  scelti.forEach(c=>{
+    const sim=c.fonte==='SIMILE QOBUZ';
+    const shuffled=[...c.ctx.topBrani.slice(0,30)].sort(()=>Math.random()-0.5).slice(0,sim?8:15);
+    shuffled.forEach(b=>poolCompleto.push({...b,artista:c.ctx.nome,_fonte:'espanso',_sim:sim,_via:c.radice}));
   });
   artistiConCtx.forEach(({nome,ctx})=>{
     const shuffled=[...ctx.topBrani.slice(3,20)].sort(()=>Math.random()-0.5).slice(0,2);
     shuffled.forEach(b=>poolCompleto.push({...b,artista:ctx.nome||nome,_fonte:'intorno',_via:nome}));
   });
-  diagVFC('Artisti espansi: '+artistiEspansi.slice(0,14).map((a,i)=>{const x=espansiCtxResults[i];return a+' ('+(x.status==='fulfilled'&&x.value?x.value.topBrani.length+' brani':'non trovato')+')';}).join(' · '));
-  diagVFC('Scartati come compilation: '+[...artistiConCtx.map(x=>x.ctx),...espansiCtxResults.map(x=>x.status==='fulfilled'&&x.value).filter(Boolean)].reduce((n,c)=>n+(c.nScartati||0),0)+' brani');
-  console.log('POOL:',poolCompleto.length,'brani | angolo:',angolo);
+  diagVFC('Artisti espansi: '+(scelti.map(c=>c.ctx.nome+' ('+c.ctx.topBrani.length+' brani)').join(' · ')||'nessuno'));
+  diagVFC('Scartati come compilation: '+[...artistiConCtx.map(x=>x.ctx),...scelti.map(c=>c.ctx)].reduce((n,c)=>n+(c.nScartati||0),0)+' brani');
+  console.log('POOL:',poolCompleto.length,'brani');
   console.log('Espansi:',[...new Set(poolCompleto.filter(b=>b._fonte!=='intorno').map(b=>b.artista))]);
   return diversificaPool(poolCompleto.filter(b=>!isBlacklisted(b.artista)));
 }
@@ -1498,6 +1393,17 @@ function aggiornaUsoUI(){
   c.textContent=USO_RIL.calls.length?fmtUSD(USO_RIL.usd):'—';
   document.getElementById('usoSub').textContent=USO_RIL.calls.length?`${fmtTok(USO_RIL.in)} in · ${fmtTok(USO_RIL.out)} out · ${USO_RIL.calls.length} chiamate`:'';
   document.getElementById('usoDet').innerHTML=(USO_RIL.diag||[]).map(d=>`<div><span>${escBan(d)}</span></div>`).join('')+((USO_RIL.diag&&USO_RIL.diag.length)?'<div style="height:8px"></div>':'')+USO_RIL.calls.map(x=>`<div><span>${x.label} · ${x.model}</span><span>${fmtTok(x.i)} / ${fmtTok(x.o)} · ${fmtUSD(x.usd)}</span></div>`).join('');
+}
+// v19.1 — copia diagnostica, nomi Wikipedia, brani e costi (nessun token o chiave)
+function copiaDiagnostica(){
+  const righe=['VFC v20 — diagnostica','Intorni: '+S.artisti.filter(a=>a.trim()).join(', ')];
+  righe.push('',...(USO_RIL.diag||[]));
+  if(typeof WIKI_ULTIMO==='string'&&WIKI_ULTIMO)righe.push('',WIKI_ULTIMO);
+  const brani=(S.currentPl&&S.currentPl.brani)||[];
+  if(brani.length)righe.push('','Brani:',...brani.map(b=>b.pos+'. '+b.artista+' — '+b.titolo+' · '+provenienzaTxt(b)));
+  if(USO_RIL.calls.length)righe.push('','Costi ('+fmtUSD(USO_RIL.usd)+'):',...USO_RIL.calls.map(x=>x.label+' · '+x.model+' · '+fmtTok(x.i)+' / '+fmtTok(x.o)+' · '+fmtUSD(x.usd)));
+  const testo=righe.join('\n');
+  navigator.clipboard.writeText(testo).then(()=>toast('Copiato')).catch(()=>toast('Copia non riuscita'));
 }
 function toggleUsoDett(){const d=document.getElementById('usoDet');d.style.display=d.style.display==='none'?'block':'none';}
 function renderUsoMain(){
@@ -1571,7 +1477,7 @@ function addBan(){
 function delBan(i){S.blacklist.splice(i,1);saveBlacklist();renderBlacklist();}
 
 /* ---------- Pool ---------- */
-function capFonte(b){return b._fonte==='simile'?4:b._fonte==='intorno'?2:8;}
+function capFonte(b){return b._sim||b._fonte==='simile'?4:b._fonte==='intorno'?2:8;}
 function diversificaPool(pool){
   const visti=new Set(),g={};
   pool.forEach(b=>{
@@ -1601,6 +1507,7 @@ function costruisciPoolListVFC(poolBrani,recentArtisti,recentBrani){
 function etichettaPool(b){
   if(b._fonte==='intorno')return ' [intorno: '+b._via+']';
   if(b._fonte==='simile')return ' [simile a '+b._via+']';
+  if(b._sim)return ' [affine a '+b._via+']';
   if(b._via)return ' [via bio '+b._via+']';
   return '';
 }
@@ -1682,7 +1589,7 @@ REGOLE DI SELEZIONE:
 3. Cerca candidati con funzioni diverse: ingresso, continuità, deviazione, tensione, apertura, centro, uscita${S.bonusOn?', e un candidato con funzione "bonus" adatto a: '+BONUS_CTX[S.dir]:''}.
 4. Almeno 2 candidati adatti a ciascun paesaggio della sequenza (${c.prog}).
 5. Ogni artista compare al massimo una volta.
-6. Provenienza dei candidati: almeno 5 devono essere [via bio X] (collaboratori e side project dalle biografie), se il pool ne offre abbastanza; al massimo 3 [simile a X]; al massimo 1 [intorno: X]. Le biografie sono la fonte principale: i brani [simile a X] sono solo un complemento.
+6. Provenienza dei candidati: almeno 5 devono essere [via bio X] (collaboratori e side project) o [affine a X] (artisti simili), se il pool ne offre abbastanza; preferisci [via bio X]; al massimo 1 [intorno: X].
 7. Non scegliere solo brani che assomigliano agli intorni: cerca anche collegamenti indiretti (collaborazioni, side project, affinità documentate).
 8. Privilegia brani meno ovvi, evita i singoli più famosi.
 9. Evita brani puramente ambient/drone senza elementi ritmici o tensione: il rilievo deve avere corpo e direzione, non solo atmosfera. Cerca un elemento che muova, che graffi, che pesi.
@@ -1738,7 +1645,7 @@ Rispondi SOLO con JSON valido:
       cand.push({pool_idx:o.i,titolo:o.b.titolo,artista:o.b.artista,album:o.b.album,durata:o.b.durata,qobuzId:o.b.id,_fonte:o.b._fonte,_via:o.b._via,funzione:'',paesaggio:'',motivo:'integrato dal pool'});
     }
   }
-  diagVFC(`Candidati: ${cand.length} (bio ${cand.filter(x=>x._fonte==='espanso').length} · simili ${cand.filter(x=>x._fonte==='simile').length} · intorni ${cand.filter(x=>x._fonte==='intorno').length})${integrati?' · '+integrati+' integrati dal codice':''}`);
+  diagVFC(`Candidati: ${cand.length} (collegati ${cand.filter(x=>x._fonte==='espanso').length} · intorni ${cand.filter(x=>x._fonte==='intorno').length})${integrati?' · '+integrati+' integrati dal codice':''}`);
   if(cand.length<5)throw new Error('Candidati insufficienti ('+cand.length+')');
   return cand;
 }
@@ -1776,7 +1683,7 @@ REGOLE DI MONTAGGIO:
 7. Il brano più intenso NON è automaticamente l'ultimo; il più bello NON è automaticamente il centro.
 8. Inserisci almeno una deviazione significativa se i candidati lo consentono, e dai-le una conseguenza: il brano successivo deve far capire perché era necessaria.
 9. L'ultimo brano deve lasciare una trasformazione, non solo "chiudere bene".
-10. Considera energia, densità, spazio, tensione, timbro implicito e funzione. A parità di efficacia, preferisci i brani con origine "via bio" a quelli "simile a": nella sequenza finale al massimo 2 brani "simile a" e al massimo 1 brano "intorno".
+10. Considera energia, densità, spazio, tensione, timbro implicito e funzione. A parità di efficacia, preferisci i brani con origine "via bio" a quelli "affine a": nella sequenza finale al massimo 1 brano "intorno".
 11. Test della transizione, per ogni coppia: "se tolgo il primo brano, il secondo perde parte del suo significato?" Se no, cerca una sequenza migliore.${S.bonusOn?`\n12. BONUS TRACK: aggiungi in fondo UN brano dei candidati non usati, adatto a "${BONUS_CTX[S.dir]}", con "bonus":true e paesaggio "Bonus". Non conta nella durata.`:''}
 
 SOTTOTITOLO: una frase breve in stile "found narrative", come un graffito, un cartello o una scritta trovata lungo il tragitto. Specifico, non generico.
@@ -3027,7 +2934,7 @@ async function processIntorno(nome,lang,tipo='intorno'){
 
 
 /* ---- parte nuova: memoria, tempo massimo, raccolta dei nomi ---- */
-const CHIAVE='vfc_wiki_v1',DURATA=21*24*3600*1000,ATTESA=30000;
+const CHIAVE='vfc_wiki_v2',DURATA=21*24*3600*1000,ATTESA=30000;
 function leggiMemoria(){
   let m={};
   try{m=JSON.parse(localStorage.getItem(CHIAVE)||'{}')||{};}catch(e){}
@@ -3058,7 +2965,14 @@ async function leggiPagina(nome,tipo){
     nome:nomeArtista(r.target),qNome:r.verification.qobuz.name,artistId:r.verification.qobuz.artistId,
     tipo:r.type,score:r.score,self:!!r._self,omonimo:haOmonimo(r.target),da:nome
   }));
-  return {membri:a.membriNoti,cand,motivo:'',daSalvare:errori===prima&&!tokenScaduto};
+  const buoni=new Set(cand.map(c=>c.nome));
+  const scarti=utili.filter(r=>!buoni.has(nomeArtista(r.target))).map(r=>{
+    const v=r.verification||{},q=v.qobuz;
+    const perche=v.status!=='voce trovata'?(v.status||'non verificato'):(q&&q.status!=='trovato'?'Qobuz: '+q.status:(v.entityType||'soglia'));
+    return nomeArtista(r.target)+' ('+perche+')';
+  });
+  const info={sezioni:a.page.sections.map(x=>x.title).filter(Boolean),link:a.relations.length,utili:utili.length,scarti:[...new Set(scarti)].slice(0,25)};
+  return {info,membri:a.membriNoti,cand,motivo:'',daSalvare:errori===prima&&!tokenScaduto};
 }
 
 // Qobuz scrive il nome con un segno in più (es. "Beak>"): l'omonimo è riconoscibile
@@ -3098,7 +3012,7 @@ async function cerca(intorni,token,avanza){
     else{
       if(avanza)avanza('Wikipedia: leggo '+nome+'…');
       p=await leggiPagina(nome,tipo);
-      if(p.daSalvare){memoria[chiave]={t:Date.now(),membri:p.membri,cand:p.cand,motivo:p.motivo};salvaMemoria(memoria);}
+      if(p.daSalvare){memoria[chiave]={t:Date.now(),info:p.info,membri:p.membri,cand:p.cand,motivo:p.motivo};salvaMemoria(memoria);}
       lette++;
     }
     if(fermo)return;
@@ -3121,16 +3035,27 @@ async function cerca(intorni,token,avanza){
   clearTimeout(timer);
   fermo=true;
   const r=raccogli(intorni,pagine);
-  return {nomi:r.nomi,omonimi:r.omonimi,falliti,tempoScaduto:scaduto,tokenScaduto,secondi:Math.round((Date.now()-inizio)/1000),lette,daMemoria};
+  const dettagli=intorni.map(i=>{
+    const p=pagine.get(norm(i));
+    return {intorno:i,motivo:p?p.motivo:'non letto (tempo scaduto)',membri:p?p.membri:[],info:p&&p.info||null,membriLetti:[...pagine.values()].filter(x=>x.radice===i&&x!==p).length};
+  });
+  return {dettagli,nomi:r.nomi,omonimi:r.omonimi,falliti,tempoScaduto:scaduto,tokenScaduto,secondi:Math.round((Date.now()-inizio)/1000),lette,daMemoria};
 }
 return {cerca};
 })();
 </script>
 <script>
-/* ====================== v19 — NOMI DA WIKIPEDIA (visibile; per nasconderlo: false) ====================== */
+/* ====================== v20 — FONTI DEI NOMI (visibile; per nasconderlo: false) ====================== */
 const WIKI_VISIBILE=true;
-const WIKI_POSTI=10;
+const POSTI_INTORNO=3;
+const FONTI=[['wiki','Wikipedia'],['bio','Biografia Qobuz'],['simili','Simili Qobuz']];
 let WIKI_ULTIMO='';
+
+function leggiFonti(){
+  try{const f=JSON.parse(localStorage.getItem('vfc_fonti'));if(f&&(f.wiki||f.bio||f.simili))return f;}catch(e){}
+  return {wiki:true,bio:true,simili:true};
+}
+const FONTI_ATTIVE=leggiFonti();
 
 function provWiki(c){
   const via=c.da!==c.radice?' ('+c.radice+')':'';
@@ -3141,49 +3066,158 @@ function provWiki(c){
   return c.da===c.radice?'progetto di un membro di '+c.radice:'progetto di '+c.da+via;
 }
 
-// Toglie intorni, banditi e recenti. Punteggi alti prima, almeno un nome per intorno.
-function scegliNomiWiki(nomi,intorni){
-  const esclusi=new Set([...intorni.map(normalizeArtistName),...getRecentArtistNames().slice(0,20)]);
-  const ok=nomi.filter(c=>!isBlacklisted(c.nome)&&!isBlacklisted(c.qNome)&&!esclusi.has(normalizeArtistName(c.nome))&&!esclusi.has(normalizeArtistName(c.qNome)))
-    .map(c=>({c,r:Math.random()})).sort((a,b)=>(b.c.score-a.c.score)||(a.r-b.r)).map(o=>o.c);
-  const scelti=[];
-  intorni.forEach(i=>{const c=ok.find(x=>x.radice===i&&!scelti.includes(x));if(c&&scelti.length<WIKI_POSTI)scelti.push(c);});
-  ok.forEach(c=>{if(scelti.length<WIKI_POSTI&&!scelti.includes(c))scelti.push(c);});
-  return scelti;
-}
-
 function wikiStato(t){
   const el=document.getElementById('wikiStato');if(el)el.textContent=t;
 }
-
-function mostraWiki(r,scelti){
-  const el=document.getElementById('wikiLista');if(!el)return;
-  el.textContent='';
-  const righe=[];
-  scelti.forEach(c=>righe.push(c.qNome+' · '+provWiki(c)));
-  if(r.omonimi.length)righe.push('Omonimi scartati: '+r.omonimi.join(', '));
-  r.falliti.forEach(f=>righe.push('Intorno non letto — '+f));
-  righe.forEach(t=>{const d=document.createElement('div');d.textContent=t;d.style.padding='3px 0';el.appendChild(d);});
-  const testa=r.nomi.length+' nomi trovati, '+scelti.length+' scelti · '+r.secondi+' s · pagine: '+r.lette+' lette, '+r.daMemoria+' dalla memoria'+(r.tempoScaduto?' · fermato a 30 s':'');
-  wikiStato(testa);
-  WIKI_ULTIMO=['VFC v19 — Wikipedia',testa,...righe,'Tutti i nomi: '+r.nomi.map(c=>c.qNome+' ['+c.radice+']').join(', ')].join('\n');
+function avanzaFonti(t){
+  wikiStato(t);
+  const g=document.getElementById('genTxt'),b=document.getElementById('genBtn');
+  if(g&&b&&b.classList.contains('loading'))g.textContent=t;
 }
 
-async function cercaNomiWiki(intorni){
-  wikiStato('Cerco su Wikipedia…');
-  const r=await window.PoolWiki.cerca(intorni,S.token,t=>{wikiStato(t);const g=document.getElementById('genTxt');const b=document.getElementById('genBtn');if(g&&b&&b.classList.contains('loading'))g.textContent=t;});
-  if(r.tokenScaduto){tokenScaduto();return null;}
-  const scelti=scegliNomiWiki(r.nomi,intorni);
-  mostraWiki(r,scelti);
-  return {r,scelti};
+// Legge i nomi dalle biografie Qobuz con Haiku. Tiene solo nomi scritti nel testo.
+async function nomiDaBio(voci){
+  const testo=voci.map(v=>v.nome+': '+v.ctx.bio).join('\n\n');
+  const j=await chiamaClaudeJSON(MODEL_FAST,'Da queste biografie musicali, estrai SOLO nomi di artisti o gruppi che appaiono letteralmente nel testo. Non aggiungere nomi che non sono scritti. Cerca: progetti paralleli, carriere soliste dei membri, altri gruppi dei membri, collaboratori (in questo ordine). Fino a 8 nomi per biografia. Rispondi SOLO con JSON: {"artisti":[{"nome":"...","da":"nome prima dei due punti"}]}\n\n'+testo,900,'nomi da bio Qobuz');
+  return (j.artisti||[]).filter(a=>{
+    const v=a&&a.nome&&a.da&&voci.find(x=>normalizeArtistName(x.nome)===normalizeArtistName(a.da));
+    return !!v&&normalize2(a.nome).length>2&&normalize2(v.ctx.bio).includes(normalize2(a.nome));
+  });
+}
+
+// Fino a 3 nomi per intorno, con le sole caselle spuntate: Wikipedia, poi biografia Qobuz, poi simili
+async function raccogliFonti(intorni,voci,statusEl){
+  const inizio=Date.now();
+  const fonti={...FONTI_ATTIVE};
+  S.wikiProv={};
+  const note=[],scelti=[],presi=new Set();
+  const per=new Map(intorni.map(i=>[i,{n:0,scarti:[],avvisi:[]}]));
+  const nIntorni=new Set([...intorni,...voci.map(v=>v.ctx.nome)].map(normalizeArtistName));
+  const recenti=new Set(getRecentArtistNames().slice(0,20));
+
+  async function riempi(intorno,lista){
+    const p=per.get(intorno);
+    let k=0;
+    while(p.n<POSTI_INTORNO&&k<lista.length&&S.token){
+      const blocco=[];
+      while(blocco.length<POSTI_INTORNO-p.n&&k<lista.length){
+        const c=lista[k++],key=normalizeArtistName(c.nome);
+        if(nIntorni.has(key)||presi.has(key))continue;
+        if(isBlacklisted(c.nome)){p.scarti.push(c.nome+' (bandito)');continue;}
+        if(recenti.has(key)){p.scarti.push(c.nome+' (usato di recente)');continue;}
+        presi.add(key);blocco.push(c);
+      }
+      const res=await Promise.all(blocco.map(c=>getArtistContext(c.nome,true,c.artistId)));
+      res.forEach((ctx,n)=>{
+        const c=blocco[n];
+        if(!ctx){p.scarti.push(c.nome+' (non trovato su Qobuz)');return;}
+        if(!ctx.topBrani.length){p.scarti.push(c.nome+' (senza brani su Qobuz)');return;}
+        p.n++;
+        scelti.push({...c,radice:intorno,ctx});
+        S.wikiProv[normalizeArtistName(ctx.nome)]=c.fonte+' · '+c.dettaglio;
+      });
+    }
+  }
+
+  let wiki=null;
+  if(fonti.wiki){
+    avanzaFonti('Cerco su Wikipedia…');
+    try{wiki=await window.PoolWiki.cerca(intorni,S.token,avanzaFonti);}
+    catch(e){note.push('Wikipedia fallita: '+e.message);}
+    if(wiki&&wiki.tokenScaduto){tokenScaduto();return null;}
+    if(wiki){
+      // progetti e carriere soliste prima, collaboratori dopo
+      const gruppo=c=>c.tipo==='Collaboratore'?1:0;
+      const ordinati=wiki.nomi.map(c=>({c,r:Math.random()})).sort((a,b)=>(gruppo(a.c)-gruppo(b.c))||(b.c.score-a.c.score)||(a.r-b.r)).map(o=>o.c);
+      await Promise.all(intorni.map(i=>riempi(i,ordinati.filter(c=>c.radice===i).map(c=>({nome:c.qNome,artistId:c.artistId,fonte:'WIKIPEDIA',dettaglio:provWiki(c)})))));
+    }
+  }
+  if(fonti.bio&&S.token){
+    const servono=voci.filter(v=>per.get(v.nome).n<POSTI_INTORNO&&v.ctx.bio);
+    if(servono.length){
+      avanzaFonti('Leggo le biografie Qobuz…');
+      try{
+        const nomi=await nomiDaBio(servono);
+        await Promise.all(servono.map(v=>{
+          const miei=nomi.filter(a=>normalizeArtistName(a.da)===normalizeArtistName(v.nome));
+          if(!miei.length)per.get(v.nome).avvisi.push('biografia Qobuz: nessun nome');
+          return riempi(v.nome,miei.map(a=>({nome:a.nome,fonte:'BIO QOBUZ',dettaglio:'dalla biografia di '+v.nome})));
+        }));
+      }catch(e){note.push('Lettura biografie fallita: '+e.message);}
+    }
+  }
+  if(fonti.simili&&S.token){
+    avanzaFonti('Aggiungo artisti simili…');
+    await Promise.all(voci.filter(v=>per.get(v.nome).n<POSTI_INTORNO).map(v=>{
+      if(!v.ctx.simili.length)per.get(v.nome).avvisi.push('Qobuz non dà artisti simili');
+      const lista=[...v.ctx.simili].sort(()=>Math.random()-0.5);
+      return riempi(v.nome,lista.map(n=>({nome:n,fonte:'SIMILE QOBUZ',dettaglio:'simile a '+v.nome})));
+    }));
+  }
+  if(!S.token)return null;
+  mostraFonti(intorni,voci,fonti,per,scelti,wiki,note,Math.round((Date.now()-inizio)/1000));
+  return scelti;
+}
+
+function mostraFonti(intorni,voci,fonti,per,scelti,wiki,note,secondi){
+  const accese=FONTI.filter(([k])=>fonti[k]).map(f=>f[1]).join(', ');
+  const testa=scelti.length+' nomi scelti · '+secondi+' s · fonti: '+accese+(wiki&&wiki.tempoScaduto?' · Wikipedia fermata a 30 s':'');
+  const copia=['VFC v20 — fonti dei nomi',testa,...note];
+  const el=document.getElementById('wikiLista');
+  if(el)el.textContent='';
+  const riga=(t,stile,dove)=>{
+    copia.push(t);
+    if(!el)return;
+    const d=document.createElement('div');d.textContent=t;d.style.cssText='padding:3px 0;'+(stile||'');(dove||el).appendChild(d);
+  };
+  note.forEach(t=>{if(!el)return;const d=document.createElement('div');d.textContent=t;el.appendChild(d);});
+  intorni.forEach(i=>{
+    const p=per.get(i),v=voci.find(x=>x.nome===i);
+    copia.push('');
+    riga(i+' — '+p.n+'/'+POSTI_INTORNO+' nomi','color:var(--text);font-weight:600;margin-top:10px');
+    if(!v)riga('Intorno non trovato su Qobuz');
+    scelti.filter(c=>c.radice===i).forEach(c=>riga(c.ctx.nome+' · '+c.fonte+' · '+c.dettaglio,'color:var(--text2)'));
+    p.avvisi.forEach(t=>riga(t));
+    const w=wiki&&wiki.dettagli.find(d=>d.intorno===i);
+    if(w){
+      if(w.motivo)riga('Wikipedia, intorno non letto: '+w.motivo);
+      else if(w.info){
+        riga('Wikipedia: link '+w.info.link+', utili '+w.info.utili+' · membri trovati: '+(w.membri.join(', ')||'nessuno')+' · pagine dei membri lette: '+w.membriLetti);
+        if(!w.membri.length)riga('Sezioni della voce: '+w.info.sezioni.join(', '));
+        if(w.info.scarti.length)riga('Scartati nella voce: '+w.info.scarti.join(', '));
+      }
+    }
+    if(p.scarti.length)riga('Scartati da VFC: '+p.scarti.join(', '));
+    const bio=v&&v.ctx.bio;
+    copia.push('Biografia Qobuz: '+(bio||'assente'));
+    if(el){
+      const det=document.createElement('details'),sm=document.createElement('summary'),tx=document.createElement('div');
+      sm.textContent=bio?'Biografia Qobuz ('+bio.length+' car.)':'Biografia Qobuz assente';
+      tx.textContent=bio||'';tx.style.padding='6px 0';
+      det.append(sm,tx);el.appendChild(det);
+    }
+  });
+  if(wiki&&wiki.omonimi.length){copia.push('');riga('Omonimi scartati: '+wiki.omonimi.join(', '),'margin-top:10px');}
+  wikiStato(testa);
+  WIKI_ULTIMO=copia.join('\n');
+  diagVFC('Nomi per intorno: '+intorni.map(i=>{
+    const miei=scelti.filter(c=>c.radice===i);
+    const n=f=>miei.filter(c=>c.fonte===f).length;
+    return i+' '+miei.length+' (wiki '+n('WIKIPEDIA')+', bio '+n('BIO QOBUZ')+', simili '+n('SIMILE QOBUZ')+')';
+  }).join(' · ')+' · fonti: '+accese);
 }
 
 async function provaWiki(){
   const intorni=S.artisti.filter(a=>a.trim());
   if(!intorni.length){toast('Inserisci almeno un intorno');return;}
   const btn=document.getElementById('wikiBtn');btn.disabled=true;
-  try{await cercaNomiWiki(intorni);}
-  catch(e){console.warn(e);wikiStato('Errore: '+e.message);}
+  try{
+    wikiStato('Leggo gli intorni su Qobuz…');
+    const res=await Promise.all(intorni.map(a=>getArtistContext(a)));
+    const voci=[];
+    res.forEach((ctx,n)=>{if(ctx)voci.push({nome:intorni[n],ctx});});
+    if(S.token)await raccogliFonti(intorni,voci);
+  }catch(e){console.warn(e);wikiStato('Errore: '+e.message);}
   btn.disabled=false;
 }
 
@@ -3192,18 +3226,29 @@ function copiaWiki(){
   navigator.clipboard.writeText(WIKI_ULTIMO).then(()=>toast('Copiato'));
 }
 
-(function creaRiquadroWiki(){
+(function creaRiquadroFonti(){
   if(!WIKI_VISIBILE)return;
   const gen=document.querySelector('.gen-wrap');if(!gen)return;
   const box=document.createElement('div');box.className='section';
-  const titolo=document.createElement('div');titolo.className='label';titolo.textContent='Nomi da Wikipedia';
-  const stato=document.createElement('div');stato.id='wikiStato';stato.style.cssText='font-size:13px;color:var(--text2);margin:8px 0';stato.textContent='Partono con «Genera rilievo».';
-  const lista=document.createElement('div');lista.id='wikiLista';lista.style.cssText='font-size:12px;color:var(--text3);line-height:1.5';
+  const titolo=document.createElement('div');titolo.className='label';titolo.textContent='Fonti dei nomi';
+  const caselle=document.createElement('div');caselle.style.cssText='margin:8px 0';
+  FONTI.forEach(([k,testo])=>{
+    const l=document.createElement('label');l.style.cssText='display:flex;align-items:center;gap:10px;padding:8px 0;font-size:15px;color:var(--text)';
+    const c=document.createElement('input');c.type='checkbox';c.id='fonte-'+k;c.checked=!!FONTI_ATTIVE[k];c.style.cssText='width:22px;height:22px;accent-color:#b8a270';
+    c.addEventListener('change',()=>{
+      FONTI_ATTIVE[k]=c.checked;
+      if(!FONTI.some(([x])=>FONTI_ATTIVE[x])){FONTI_ATTIVE[k]=true;c.checked=true;toast('Serve almeno una fonte');}
+      try{localStorage.setItem('vfc_fonti',JSON.stringify(FONTI_ATTIVE));}catch(e){}
+    });
+    l.append(c,document.createTextNode(testo));caselle.appendChild(l);
+  });
+  const stato=document.createElement('div');stato.id='wikiStato';stato.style.cssText='font-size:13px;color:var(--text2);margin:8px 0';stato.textContent='La ricerca parte con «Genera rilievo».';
+  const lista=document.createElement('div');lista.id='wikiLista';lista.style.cssText='font-size:12px;color:var(--text3);line-height:1.5;overflow-wrap:anywhere';
   const riga=document.createElement('div');riga.style.cssText='display:flex;gap:10px;margin-top:10px';
   [['wikiBtn','Cerca i nomi',provaWiki],['wikiCopia','Copia',copiaWiki]].forEach(([id,testo,fn])=>{
     const b=document.createElement('button');b.id=id;b.type='button';b.className='pill-btn';b.textContent=testo;b.addEventListener('click',fn);riga.appendChild(b);
   });
-  box.append(titolo,stato,lista,riga);
+  box.append(titolo,caselle,stato,riga,lista);
   gen.parentNode.insertBefore(box,gen);
 })();
 </script>
