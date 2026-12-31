@@ -405,7 +405,7 @@ textarea.input{resize:none;line-height:1.65;padding-top:10px}
     <div class="page-head-row">
       <div>
         <div class="page-title">Rilievo <em id="nextNumTitle">01</em></div>
-        <div class="page-app">Vista fuori campo · v20</div>
+        <div class="page-app">Vista fuori campo · v20.1</div>
       </div>
       <button class="pill-btn" onclick="overrideNum()">modifica</button>
     </div>
@@ -1396,7 +1396,7 @@ function aggiornaUsoUI(){
 }
 // v19.1 — copia diagnostica, nomi Wikipedia, brani e costi (nessun token o chiave)
 function copiaDiagnostica(){
-  const righe=['VFC v20 — diagnostica','Intorni: '+S.artisti.filter(a=>a.trim()).join(', ')];
+  const righe=['VFC v20.1 — diagnostica','Intorni: '+S.artisti.filter(a=>a.trim()).join(', ')];
   righe.push('',...(USO_RIL.diag||[]));
   if(typeof WIKI_ULTIMO==='string'&&WIKI_ULTIMO)righe.push('',WIKI_ULTIMO);
   const brani=(S.currentPl&&S.currentPl.brani)||[];
@@ -1780,6 +1780,40 @@ function curvaVFC(pl,c,cand){
   return {pen,txt:p.join(' '),v,t:tg};
 }
 
+// v20.1 — se la durata supera il massimo, sostituisce un brano lungo con uno più corto
+function accorciaVFC(pl,c,cand){
+  const prima=minTotali(pl.brani);
+  if(prima<=c.dur.max)return;
+  const fissi=new Set(cand.filter(x=>x.obbligatorio).map(x=>x.pool_idx));
+  let cambi=0;
+  while(minTotali(pl.brani)>c.dur.max&&cambi<pl.brani.length){
+    const tot=minTotali(pl.brani);
+    const usati=new Set(pl.brani.map(b=>b.pool_idx));
+    const artisti=new Set(pl.brani.map(b=>normalizeArtistName(b.artista)));
+    let scelta=null;
+    pl.brani.forEach((b,i)=>{
+      if(b.bonus||b.pinned||fissi.has(b.pool_idx))return;
+      c.poolList.forEach((p,n)=>{
+        if(usati.has(n+1))return;
+        const stesso=normalizeArtistName(p.artista)===normalizeArtistName(b.artista);
+        // stesso artista, oppure un artista nuovo della stessa fonte
+        if(!stesso&&(artisti.has(normalizeArtistName(p.artista))||p._fonte!==b._fonte))return;
+        const d=parseDurMin(p.durata),meno=parseDurMin(b.durata)-d;
+        if(!(d>=2)||!(meno>0))return;
+        const nuovo=tot-meno;
+        if(nuovo<c.dur.min)return;
+        // meglio chi rientra nel target; poi lo stesso artista; poi il cambio più piccolo (o il più grande, se non basta)
+        const voto=(nuovo<=c.dur.max?0:1000)+(stesso?0:100)+(nuovo<=c.dur.max?meno:50-meno);
+        if(!scelta||voto<scelta.voto)scelta={voto,i,p,n};
+      });
+    });
+    if(!scelta)break;
+    const p=scelta.p;
+    pl.brani[scelta.i]={...pl.brani[scelta.i],pool_idx:scelta.n+1,artista:p.artista,titolo:p.titolo,album:p.album||'',durata:p.durata,qobuzId:p.id,_fonte:p._fonte,_via:p._via,motivazione:'scelto per rispettare la durata'};
+    cambi++;
+  }
+  diagVFC(cambi?`Durata: ${cambi} brani sostituiti (${prima.toFixed(1)} → ${minTotali(pl.brani).toFixed(1)} min)`:`Durata: ${prima.toFixed(1)} min, nessun brano più corto adatto`);
+}
 function completaDurataVFC(pl,c,cand){
   const lista=PAES[S.dir];
   const nMin=Math.max(4,c.arco.length-1);
@@ -1844,7 +1878,7 @@ async function montaRilievoVFC(c,cand){
   };
   const mostra=cv=>cv.v.length?cv.v.map(x=>x==null?'?':x.toFixed(0)).join('-')+' (curva '+cv.t.map(x=>x.toFixed(0)).join('-')+')':'';
   let val=valuta(pl);
-  diagVFC('Curva del montaggio: '+(mostra(val.cv)||'non misurabile')+(val.cv.txt?' · PROBLEMI: '+val.cv.txt:' · ok'));
+  diagVFC('Curva del montaggio: '+(mostra(val.cv)||'non misurabile')+(val.txt?' · PROBLEMI: '+val.txt:' · ok'));
   if(val.txt){
     console.log('MONTAGGIO: ritento una volta —',val.txt);
     try{
@@ -1852,7 +1886,7 @@ async function montaRilievoVFC(c,cand){
       const pl2=assemblaMontaggioVFC(r2,c,cand);
       const val2=valuta(pl2);
       const tengo2=val2.score<=val.score;
-      diagVFC('Dopo la correzione: '+(mostra(val2.cv)||'non misurabile')+(val2.cv.txt?' · restano problemi':' · ok')+' · '+(tengo2?'uso la nuova sequenza':'tengo la prima'));
+      diagVFC('Dopo la correzione: '+(mostra(val2.cv)||'non misurabile')+(val2.txt?' · restano problemi: '+val2.txt:' · ok')+' · '+(tengo2?'uso la nuova sequenza':'tengo la prima'));
       if(tengo2)pl=pl2;
     }catch(e){console.log('Secondo montaggio fallito, tengo il primo',e);}
   }
@@ -1864,6 +1898,7 @@ async function montaRilievoVFC(c,cand){
   });
   completaDurataVFC(pl,c,cand);
   completaDaPoolVFC(pl,c);
+  accorciaVFC(pl,c,cand);
   pl.brani.forEach((b,i)=>{b.pos=i+1;});
   pl.titolo=`Vista fuori campo // Rilievo ${c.num} ${c.tag}`;
   pl.durata_totale=fmtDur(minTotali(pl.brani));
@@ -3078,8 +3113,9 @@ function avanzaFonti(t){
 // Legge i nomi dalle biografie Qobuz con Haiku. Tiene solo nomi scritti nel testo.
 async function nomiDaBio(voci){
   const testo=voci.map(v=>v.nome+': '+v.ctx.bio).join('\n\n');
-  const j=await chiamaClaudeJSON(MODEL_FAST,'Da queste biografie musicali, estrai SOLO nomi di artisti o gruppi che appaiono letteralmente nel testo. Non aggiungere nomi che non sono scritti. Cerca: progetti paralleli, carriere soliste dei membri, altri gruppi dei membri, collaboratori (in questo ordine). Fino a 8 nomi per biografia. Rispondi SOLO con JSON: {"artisti":[{"nome":"...","da":"nome prima dei due punti"}]}\n\n'+testo,900,'nomi da bio Qobuz');
+  const j=await chiamaClaudeJSON(MODEL_FAST,'Da queste biografie musicali, estrai SOLO nomi di artisti o gruppi che appaiono letteralmente nel testo. Non aggiungere nomi che non sono scritti. Cerca: progetti paralleli, carriere soliste dei membri, altri gruppi dei membri, collaboratori (in questo ordine). Fino a 8 nomi per biografia. Per ogni nome indica il "legame": "membro", "progetto", "collaborazione" oppure "paragone". Usa "paragone" se il testo cita il nome come confronto, somiglianza, influenza o ispirazione (per esempio: ricorda, sulla scia di, shades of, echoes of). In caso di dubbio usa "paragone". Rispondi SOLO con JSON: {"artisti":[{"nome":"...","da":"nome prima dei due punti","legame":"..."}]}\n\n'+testo,900,'nomi da bio Qobuz');
   return (j.artisti||[]).filter(a=>{
+    if(!a||!['membro','progetto','collaborazione'].includes(a.legame))return false; // v20.1: niente paragoni
     const v=a&&a.nome&&a.da&&voci.find(x=>normalizeArtistName(x.nome)===normalizeArtistName(a.da));
     return !!v&&normalize2(a.nome).length>2&&normalize2(v.ctx.bio).includes(normalize2(a.nome));
   });
@@ -3162,7 +3198,7 @@ async function raccogliFonti(intorni,voci,statusEl){
 function mostraFonti(intorni,voci,fonti,per,scelti,wiki,note,secondi){
   const accese=FONTI.filter(([k])=>fonti[k]).map(f=>f[1]).join(', ');
   const testa=scelti.length+' nomi scelti · '+secondi+' s · fonti: '+accese+(wiki&&wiki.tempoScaduto?' · Wikipedia fermata a 30 s':'');
-  const copia=['VFC v20 — fonti dei nomi',testa,...note];
+  const copia=['VFC v20.1 — fonti dei nomi',testa,...note];
   const el=document.getElementById('wikiLista');
   if(el)el.textContent='';
   const riga=(t,stile,dove)=>{
